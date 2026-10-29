@@ -337,14 +337,14 @@ export function getLastVerifyResultForWorkspace(root: string): typeof lastVerify
 
 export function recordVerifyResult(
 	command: string,
-	result: { passed: boolean; output: string; durationMs?: number },
+	result: { passed: boolean; output: string; durationMs?: number; timedOut?: boolean },
 	sessionID?: string,
 	root = getWorkspaceRoot(),
 ): void {
 	lastVerify = {
 		command,
 		passed: result.passed,
-		output: snipVerifyOutput(result.output, result.passed),
+		output: snipVerifyOutput(result.output, result.timedOut === true ? "unknown" : result.passed ? "passed" : "failed"),
 		timestamp: Date.now(),
 		durationMs: result.durationMs,
 		commitHash: getCurrentGitCommitHash(root),

@@ -1588,6 +1588,20 @@ writeFileSync(timeoutArgs.filePath, "after");
 const timeoutOutput = { title: "edit", output: "edited", metadata: {} };
 await validatorAfter?.({ tool: "edit", sessionID: "s-validator", callID: "validator-4", args: timeoutArgs }, timeoutOutput);
 check("post-edit validator timeout is bounded and reported", timeoutOutput.output.includes("timed out"));
+// A validator killed at its limit did not fail. Naming it a failure sends the
+// agent debugging a check that never reached an assertion, and the fix is a
+// longer validator timeout. Both validators match timeout.ts, so the genuine
+// `**/*.ts` failure appears in the same message; assert on the timed-out
+// validator's own line rather than on the message as a whole.
+const timeoutValidatorLine = timeoutOutput.output
+	.split("\n")
+	.find((line) => line.includes("Post-edit validator") && line.includes("setTimeout"));
+check(
+	"post-edit validator timeout names the limit instead of claiming a failed check",
+	Boolean(timeoutValidatorLine) &&
+		timeoutValidatorLine!.includes("did not finish within 25ms") &&
+		!timeoutValidatorLine!.includes("failed"),
+);
 
 writeFileSync(join(validatorDir, "patched-a.ts"), "before");
 writeFileSync(join(validatorDir, "patched-b.ts"), "before");
@@ -2389,6 +2403,39 @@ check(
 check(
 	"verification timeout names a remedy the agent can actually apply",
 	String(timeoutFinalRes).includes("verifyTimeoutMs") && String(timeoutFinalRes).includes("WORKFLOW_GUARD_VERIFY_TIMEOUT_MS"),
+);
+// The tail is rendered by the verify engine, the reason by the dispatcher.
+// Two formatters meant the reason said 50ms while the tail said "after 0s",
+// which reads as no limit at all. One formatter, asserted at both ends.
+check(
+	"a timed-out tail names the same limit at the same precision as the reason",
+	String(timeoutFinalRes).includes("Verification timed out after 50ms") &&
+		!String(timeoutFinalRes).includes("timed out after 0s"),
+);
+// The tail is also snipped, and the snipper used to label it "all tests
+// passing" because a timeout was routed down the pass branch. A killed suite
+// is not a passing suite, and this is the same message the agent reads. The
+// omission marker only appears once the snipper has more lines than its budget,
+// so the positive label is pinned by the snip unit check above; here the
+// invariant is that no claim of passing can appear on this path at all.
+check(
+	"a timed-out tail never claims the killed suite passed",
+	!String(timeoutFinalRes).includes("all tests passing"),
+);
+// The message text is the human half. The distinct code is the machine
+// readable half, and audit records, evidence, and the V2 permission seat all
+// key on it. Asserting only prose let the code be collapsed back into
+// verification_failed with the suite still green.
+// The rejected write does not move the todo list, so the task is still active
+// and this call reaches the same gate.
+const timeoutDecision = await guardToolDecision(
+	"todowrite",
+	{ todos: [item("timeout work", "completed")] },
+	{ sessionID: "s-verify-timeout" },
+);
+check(
+	"verification timeout carries its own decision code",
+	timeoutDecision.status === "blocked" && timeoutDecision.code === "verification_timed_out",
 );
 setWorkspaceRoot(verifyRepo);
 reloadProjectConfig(verifyRepo);
@@ -4089,12 +4136,22 @@ check("read on .env file returns blocked message with masked variable schema hin
 
 // Feature 2: Verification output snipping
 const verbosePassingLogs = Array.from({ length: 100 }, (_, i) => `PASS: test #${i} passed successfully`).join("\n");
-const snippedPass = snipVerifyOutput(verbosePassingLogs, true, 20);
+const snippedPass = snipVerifyOutput(verbosePassingLogs, "passed", 20);
 check("snipVerifyOutput truncates verbose passing logs", snippedPass.includes("lines omitted") && snippedPass.split("\n").length < 30);
 
 const verboseFailingLogs = Array.from({ length: 80 }, (_, i) => i === 40 ? "FAIL: AssertionError: expected true to be false\n    at Object.<anonymous> (test.ts:42:1)" : `info log line ${i}`).join("\n");
-const snippedFail = snipVerifyOutput(verboseFailingLogs, false, 20);
+const snippedFail = snipVerifyOutput(verboseFailingLogs, "failed", 20);
 check("snipVerifyOutput preserves failure keywords on fail", snippedFail.includes("AssertionError") || snippedFail.includes("FAIL:"));
+// A run that never finished proved nothing. Snipping it as passing printed
+// "all tests passing" about a suite that was killed; snipping it as failing
+// printed a "Verification Failed" header nobody observed. Both are false
+// statements about the same evidence, so the third outcome is its own label.
+const verboseTimedOutLogs = Array.from({ length: 100 }, (_, i) => `info log line ${i}`).join("\n");
+const snippedTimeout = snipVerifyOutput(verboseTimedOutLogs, "unknown", 20);
+check(
+	"snipVerifyOutput does not claim a timed-out run passed or failed",
+	!snippedTimeout.includes("all tests passing") && !snippedTimeout.includes("Verification Failed") && snippedTimeout.includes("outcome unknown"),
+);
 
 // Feature 3: Git snapshot & mutation counts
 check("getCurrentGitCommitHash returns commit string in git repo", typeof getCurrentGitCommitHash(conflictRepo) === "string");
