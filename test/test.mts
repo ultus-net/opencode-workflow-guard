@@ -2987,6 +2987,15 @@ const statusResult = await customPlugin.tool?.guard_status?.execute({}, {} as an
 check("guard_status executes and returns JSON string", typeof statusResult === "string" && statusResult.includes("workspaceRoot"));
 const parsedStatus = JSON.parse(statusResult as string);
 check("guard_status exposes subject-bound evidence references", parsedStatus.lastVerify === null || (typeof parsedStatus.lastVerify.evidenceId === "string" && typeof parsedStatus.lastVerify.fresh === "boolean"));
+// guard_status is the machine-readable half the agent reads before finalizing.
+// A timed-out run must not read as a failing one there either.
+recordVerifyResult("npm test", { passed: false, output: "killed", durationMs: 50, timedOut: true }, undefined, root);
+const timeoutStatus = JSON.parse(String(await customPlugin.tool?.guard_status?.execute({}, {} as any)));
+check(
+	"guard_status marks a timed-out verification as timedOut rather than a failure",
+	timeoutStatus.lastVerify?.timedOut === true && timeoutStatus.lastVerify?.passed === false,
+);
+resetVerifyState();
 check("guard_status exposes effective operation profile without TUI state", parsedStatus.projectConfig.profile === "interactive" && typeof parsedStatus.projectConfig.recoveryCheckpoints === "boolean");
 check("guard_status exposes disabled-by-default Ralph accountability state", parsedStatus.ralph?.enabled === false && parsedStatus.ralph?.maxIterations === 10 && parsedStatus.ralph?.outcome === null);
 check("guard_status exposes bounded outstanding requirements", Array.isArray(parsedStatus.outstandingRequirements) && parsedStatus.outstandingRequirements.every((requirement: unknown) => ["verification", "review", "documentation"].includes(String(requirement))));
@@ -4176,6 +4185,20 @@ check("compaction context includes subagent session & parent attribution", compa
 check("compaction context includes Operational Guard State header", compactText.includes("Operational Guard State"));
 check("compaction context includes Git Branch status", compactText.includes("Git Branch:"));
 check("compaction context includes Test Verification status", compactText.includes("Test Verification:"));
+// A timed-out run is not a failing run in the compacted context either. The
+// summary is what a post-compaction agent reads first, so "FAILED" there sends
+// it hunting for an assertion that never ran.
+recordVerifyResult("npm test", { passed: false, output: "killed", durationMs: 50, timedOut: true }, "s-active");
+const timeoutCompactingContext: { context: string[] } = { context: [] };
+if (typeof compactSubagentFn === "function") {
+	await compactSubagentFn({ sessionID: "s-active" } as any, timeoutCompactingContext as any);
+}
+const timeoutCompactText = timeoutCompactingContext.context[0] ?? "";
+check(
+	"compaction context reports a timed-out verification as unknown, not failed",
+	timeoutCompactText.includes("Test Verification: TIMED OUT") && !timeoutCompactText.includes("Test Verification: FAILED"),
+);
+recordVerifyResult("npm test", { passed: true, output: "ok" }, "s-active");
 check("compaction context includes Secondary Review status", compactText.includes("Secondary Review:"));
 const unrelatedCompactingContext: { context: string[] } = { context: [] };
 if (typeof compactSubagentFn === "function") {

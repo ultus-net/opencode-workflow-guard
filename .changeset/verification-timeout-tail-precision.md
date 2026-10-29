@@ -28,6 +28,12 @@ unknown, the run did not finish". Every call site states which of the three it
 observed. The post-edit validators also report a timeout as a timeout, naming the
 limit, instead of as a failed validator.
 
+The same attribution reached the compaction summary. It rendered
+`Test Verification: FAILED` from `passed` alone, so a timed-out run read as a
+failure in the context a post-compaction agent sees first. `VerifyResult` now
+carries `timedOut`, and both entrypoints report
+`TIMED OUT (result unknown, not a failing test)` instead.
+
 The block reason now also names the config file as `.opencode/workflow-guard.json
 or .jsonc`. The `.jsonc` candidate was always read; the remedy text named only
 the `.json` form, so a project using JSONC could not tell its own config was
@@ -35,7 +41,9 @@ supported.
 
 Regression coverage asserts the tail carries the limit at the precision it was
 set, never renders "after 0s", and never claims a killed suite passed, next to
-the existing checks that the reason names the limit and the remedy. The
+the existing checks that the reason names the limit and the remedy. Further
+checks cover the timed-out snip label, a validator timeout naming its limit, and
+the compaction summary reporting the timeout rather than a failure. The
 decision-code check keeps `verification_timed_out` distinct from
 `verification_failed`, because audit records, evidence, and the V2 permission
 seat key on the code rather than the prose.

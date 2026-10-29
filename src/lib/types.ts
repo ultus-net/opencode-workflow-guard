@@ -100,6 +100,12 @@ export interface VerifyResult {
 	output: string;
 	timestamp: number;
 	durationMs?: number;
+	/**
+	 * Set when the run was killed at its limit. The result is neither a pass nor
+	 * a fail, so any human-readable summary of it must say "timed out" rather
+	 * than claim a failing test.
+	 */
+	timedOut?: boolean;
 	commitHash?: string;
 	gitStatus?: string;
 	workspaceRoot?: string;
@@ -162,6 +168,8 @@ export interface AuditEntry {
 		verification?: {
 			command: string;
 			passed: boolean;
+			/** A timed-out run is neither a pass nor a fail; the audit must not imply one. */
+			timedOut?: boolean;
 			fresh: boolean;
 			durationMs?: number;
 		};

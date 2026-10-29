@@ -140,7 +140,7 @@ This is a policy and enforcement layer, not an agent harness. Policies may const
   - Caps injected continuity context at 8,000 characters. Operational guard state is preserved first. The remaining budget holds active tasks, review follow-ups, and fresh local project memory.
   - Active `todowrite` tasks with status badges and subagent hierarchy attribution.
   - Active Git branch name and protected branch status.
-  - Test verification status (passed/failed, test command, and commit hash).
+  - Test verification status (passed/failed/timed out, test command, and commit hash). A timed-out run is reported as `TIMED OUT (result unknown, not a failing test)` rather than as a failure, so the compacted context cannot restate the misattribution.
   - Secondary review verdicts (reviewer name and approval status).
   - Uncommitted mutation counts.
 - Compacted project-memory context points back to `project_memory_search` for deeper historical retrieval instead of attempting to embed the full durable store.

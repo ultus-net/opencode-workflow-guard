@@ -347,6 +347,7 @@ export function recordVerifyResult(
 		output: snipVerifyOutput(result.output, result.timedOut === true ? "unknown" : result.passed ? "passed" : "failed"),
 		timestamp: Date.now(),
 		durationMs: result.durationMs,
+		timedOut: result.timedOut === true,
 		commitHash: getCurrentGitCommitHash(root),
 		gitStatus: getGitStatusSummary(root),
 		workspaceRoot: projectRootKey(root),

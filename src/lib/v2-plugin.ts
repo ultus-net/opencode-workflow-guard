@@ -510,7 +510,7 @@ export const WorkflowGuardV2 = async (ctx: V2Context) => {
 			];
 			if (lastV) {
 				stateLines.push(
-					`- Test Verification: ${lastV.passed ? "PASSED" : "FAILED"} (${lastV.command})${lastV.commitHash ? ` at commit ${lastV.commitHash.slice(0, 7)}` : ""}`,
+					`- Test Verification: ${lastV.passed ? "PASSED" : lastV.timedOut ? "TIMED OUT (result unknown, not a failing test)" : "FAILED"} (${lastV.command})${lastV.commitHash ? ` at commit ${lastV.commitHash.slice(0, 7)}` : ""}`,
 				);
 			}
 			if (lastR) {
