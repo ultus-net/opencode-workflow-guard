@@ -31,8 +31,14 @@ limit, instead of as a failed validator.
 The same attribution reached the compaction summary. It rendered
 `Test Verification: FAILED` from `passed` alone, so a timed-out run read as a
 failure in the context a post-compaction agent sees first. `VerifyResult` now
-carries `timedOut`, and both entrypoints report
-`TIMED OUT (result unknown, not a failing test)` instead.
+carries `timedOut` and the limit that was hit, and both entrypoints report
+`TIMED OUT within <limit> (result unknown, not a failing test)`. `guard_status`
+and the decision audit expose the same two fields, so no caller has to infer the
+outcome from `passed`.
+
+The recorded-run type is shared rather than duplicated. `recordVerifyResult`
+takes the fields it actually stores, so the limit travels with the outcome
+instead of being dropped at that boundary.
 
 The block reason now also names the config file as `.opencode/workflow-guard.json
 or .jsonc`. The `.jsonc` candidate was always read; the remedy text named only

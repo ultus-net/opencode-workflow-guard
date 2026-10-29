@@ -4188,7 +4188,7 @@ check("compaction context includes Test Verification status", compactText.includ
 // A timed-out run is not a failing run in the compacted context either. The
 // summary is what a post-compaction agent reads first, so "FAILED" there sends
 // it hunting for an assertion that never ran.
-recordVerifyResult("npm test", { passed: false, output: "killed", durationMs: 50, timedOut: true }, "s-active");
+recordVerifyResult("npm test", { passed: false, output: "killed", durationMs: 50, timedOut: true, timeoutMs: 50 }, "s-active");
 const timeoutCompactingContext: { context: string[] } = { context: [] };
 if (typeof compactSubagentFn === "function") {
 	await compactSubagentFn({ sessionID: "s-active" } as any, timeoutCompactingContext as any);
@@ -4197,6 +4197,12 @@ const timeoutCompactText = timeoutCompactingContext.context[0] ?? "";
 check(
 	"compaction context reports a timed-out verification as unknown, not failed",
 	timeoutCompactText.includes("Test Verification: TIMED OUT") && !timeoutCompactText.includes("Test Verification: FAILED"),
+);
+// The limit travels with the outcome, so the summary names it at the precision
+// it was set rather than rounding a sub-second limit to "0s".
+check(
+	"compaction context names the limit that was hit at its own precision",
+	timeoutCompactText.includes("TIMED OUT within 50ms"),
 );
 recordVerifyResult("npm test", { passed: true, output: "ok" }, "s-active");
 check("compaction context includes Secondary Review status", compactText.includes("Secondary Review:"));

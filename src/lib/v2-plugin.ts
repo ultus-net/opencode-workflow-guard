@@ -55,6 +55,7 @@ import {
 import { secretIn } from "../policies/secrets.ts";
 import { createCustomTools, buildWorkflowGuardSystemGuidance } from "./custom-tools.ts";
 import { isMutatingSurfaceTool, isReadOnlyRole, SHELL_TOOL_NAMES } from "./guard-dispatcher.ts";
+import { formatTimeoutLimit } from "./verify.ts";
 import { ToolInvocationLifecycle } from "./tool-lifecycle.ts";
 import { ToolOutcomeTracker, type ToolOutcomePart } from "./tool-outcomes.ts";
 import { EDIT_TOOL_NAMES, fetchParentSession, fetchParentSessionID, effectiveTodos } from "../policies/todo.ts";
@@ -510,7 +511,7 @@ export const WorkflowGuardV2 = async (ctx: V2Context) => {
 			];
 			if (lastV) {
 				stateLines.push(
-					`- Test Verification: ${lastV.passed ? "PASSED" : lastV.timedOut ? "TIMED OUT (result unknown, not a failing test)" : "FAILED"} (${lastV.command})${lastV.commitHash ? ` at commit ${lastV.commitHash.slice(0, 7)}` : ""}`,
+					`- Test Verification: ${lastV.passed ? "PASSED" : lastV.timedOut ? `TIMED OUT within ${formatTimeoutLimit(lastV.timeoutMs)} (result unknown, not a failing test)` : "FAILED"} (${lastV.command})${lastV.commitHash ? ` at commit ${lastV.commitHash.slice(0, 7)}` : ""}`,
 				);
 			}
 			if (lastR) {

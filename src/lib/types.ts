@@ -106,6 +106,8 @@ export interface VerifyResult {
 	 * than claim a failing test.
 	 */
 	timedOut?: boolean;
+	/** The limit that was hit, so a summary can name it at the precision it was set. */
+	timeoutMs?: number;
 	commitHash?: string;
 	gitStatus?: string;
 	workspaceRoot?: string;

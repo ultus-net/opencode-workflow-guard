@@ -277,6 +277,13 @@ export interface VerifyRun {
 	timeoutMs?: number;
 }
 
+/**
+ * The part of a verification run that gets recorded as evidence. `timeoutMs`
+ * travels with `timedOut` so a summary can name the limit at its own precision
+ * instead of guessing at it.
+ */
+export type VerifyOutcomeFields = Pick<VerifyRun, "passed" | "output" | "timedOut" | "timeoutMs"> & { durationMs?: number };
+
 export async function runVerify(
 	command: string,
 	root: string,

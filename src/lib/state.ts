@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { audit, getReviewCacheFilePath, loadReviewCache, persistReviewCache, persistVerifyCache, persistVerifyHistory } from "./audit.ts";
 import { findGitRoot, getCachedProjectConfig, isSameGitRepo, loadProjectConfig, projectRootKey } from "./project-config.ts";
 import { snipVerifyOutput, getCurrentGitCommitHash, getGitStatusSummary, getGitWorktreeFingerprint, getTrackedWorktreeFingerprint } from "./verify.ts";
+import type { VerifyOutcomeFields } from "./verify.ts";
 import { normalizeLiveControlPlaneRoots } from "./live-control-plane.ts";
 import type {
 	TodoSdkClient,
@@ -337,7 +338,7 @@ export function getLastVerifyResultForWorkspace(root: string): typeof lastVerify
 
 export function recordVerifyResult(
 	command: string,
-	result: { passed: boolean; output: string; durationMs?: number; timedOut?: boolean },
+	result: VerifyOutcomeFields,
 	sessionID?: string,
 	root = getWorkspaceRoot(),
 ): void {
@@ -348,6 +349,7 @@ export function recordVerifyResult(
 		timestamp: Date.now(),
 		durationMs: result.durationMs,
 		timedOut: result.timedOut === true,
+		timeoutMs: result.timeoutMs,
 		commitHash: getCurrentGitCommitHash(root),
 		gitStatus: getGitStatusSummary(root),
 		workspaceRoot: projectRootKey(root),
