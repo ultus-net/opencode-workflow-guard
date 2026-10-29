@@ -184,7 +184,7 @@ This is a policy and enforcement layer, not an agent harness. Policies may const
 
 ### 24. Completion Claims vs Evidence (Observability)
 - When the assistant's final response text asserts completion or passing verification, the guard compares the claim against recorded verification evidence for that session. The trigger phrases are "all tests pass", "work is done", and "verified".
-- Mismatches are journaled to the audit trail and logged at info level. A mismatch means failing verification, stale evidence due to mutations after the verify run, or no evidence at all. This is **observability, not gating**. The response is never blocked, but a confident wrap-up cannot silently contradict a failing or absent verification state.
+- Mismatches are journaled to the audit trail and logged at info level. A mismatch means failing verification, a timed-out verification, stale evidence due to mutations after the verify run, or no evidence at all. This is **observability, not gating**. The response is never blocked, but a confident wrap-up cannot silently contradict a failing or absent verification state. A timed-out run gets its own `timed-out` evidence state rather than being filed as `failing`, so the journal names the limit that was hit instead of implying an assertion broke.
 - Uses the `experimental.text.complete` hook. Claim detection is a conservative phrase heuristic to avoid false positives on casual wording.
 
 ### 25. Live-Documentation Research Floor

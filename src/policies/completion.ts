@@ -2,7 +2,7 @@ import { isEvidenceFresh, verificationEvidence } from "../lib/evidence.ts";
 import { projectRootKey } from "../lib/project-config.ts";
 import { getWorkspaceRoot, sessionVerifyResults, lastVerify, sessionMutationTimestamps, lastMutationTimestamp } from "../lib/state.ts";
 import type { VerifyResult } from "../lib/types.ts";
-import { getCurrentGitCommitHash, getGitWorktreeFingerprint } from "../lib/verify.ts";
+import { getCurrentGitCommitHash, formatTimeoutLimit, getGitWorktreeFingerprint } from "../lib/verify.ts";
 
 /**
  * Claims-vs-evidence check (Policy 24): when the assistant's final text
@@ -26,7 +26,7 @@ const VERIFICATION_FRESH_WINDOW_MS = 120_000;
 export interface CompletionClaimCheck {
 	claimsCompletion: boolean;
 	claim?: string;
-	evidenceState?: "fresh-pass" | "stale-pass" | "failing" | "missing";
+	evidenceState?: "fresh-pass" | "stale-pass" | "failing" | "timed-out" | "missing";
 	reason?: string;
 }
 
@@ -61,7 +61,10 @@ export function checkCompletionClaims(
 		evidenceState =
 			context?.sessionID && mutationTimestamp > 0 ? "stale-pass" : "missing";
 	} else if (!verifyResult.passed) {
-		evidenceState = "failing";
+		// A timed-out run proved nothing. Filing it under "failing" tells the
+		// reader an assertion broke, which is the misattribution Policy 10 now
+		// avoids everywhere else.
+		evidenceState = verifyResult.timedOut === true ? "timed-out" : "failing";
 	} else if (
 		!isEvidenceFresh(verificationEvidence(verifyResult, context?.sessionID), {
 			workspace: projectRootKey(getWorkspaceRoot()),
@@ -84,6 +87,7 @@ export function checkCompletionClaims(
 		missing:
 			"the response asserts completion/verification, but no verification evidence has been recorded in this session.",
 		failing: `the response asserts completion, but the latest verification (${verifyResult?.command}) FAILED.`,
+		"timed-out": `the response asserts completion, but the latest verification (${verifyResult?.command}) did not finish within ${formatTimeoutLimit(verifyResult?.timeoutMs)}, so its result is unknown rather than failing.`,
 		"stale-pass":
 			"the response asserts completion, but the last passing verification is stale - mutations were recorded after it.",
 		"fresh-pass": "",

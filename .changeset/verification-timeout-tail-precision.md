@@ -40,7 +40,14 @@ The recorded-run type is shared rather than duplicated. `recordVerifyResult`
 takes the fields it actually stores, so the limit travels with the outcome
 instead of being dropped at that boundary.
 
-The block reason now also names the config file as `.opencode/workflow-guard.json
+The claims-vs-evidence policy (Policy 24) filed a timed-out run as `failing`
+too. That is the same misattribution in the audit trail, and the guard's own
+dogfood run recorded it: several `experimental.text.complete` rows said
+"has failing verification evidence" for a run that had timed out. A timed-out
+run now gets its own `timed-out` evidence state, and its reason names the limit
+that was hit.
+
+The block reason also names the config file as `.opencode/workflow-guard.json
 or .jsonc`. The `.jsonc` candidate was always read; the remedy text named only
 the `.json` form, so a project using JSONC could not tell its own config was
 supported.
@@ -48,8 +55,9 @@ supported.
 Regression coverage asserts the tail carries the limit at the precision it was
 set, never renders "after 0s", and never claims a killed suite passed, next to
 the existing checks that the reason names the limit and the remedy. Further
-checks cover the timed-out snip label, a validator timeout naming its limit, and
-the compaction summary reporting the timeout rather than a failure. The
+checks cover the timed-out snip label, a validator timeout naming its limit, the
+compaction summary reporting the timeout rather than a failure, and the
+claims-vs-evidence state staying distinct from `failing`. The
 decision-code check keeps `verification_timed_out` distinct from
 `verification_failed`, because audit records, evidence, and the V2 permission
 seat key on the code rather than the prose.

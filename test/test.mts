@@ -5160,6 +5160,19 @@ recordVerifyResult("npm test", { passed: false, output: "1 failed" }, "s-claim-f
 const failCheck = checkCompletionClaims("All tests pass.", { sessionID: "s-claim-fail" });
 check("failing verification contradicts the claim", failCheck.evidenceState === "failing" && typeof failCheck.reason === "string");
 
+// A timed-out run proved nothing, so it must not be filed as a failure. The
+// audit trail is where this surfaces: a timeout journaled as "failing" tells a
+// reader an assertion broke when nothing ran to completion.
+resetVerifyState();
+recordVerifyResult("npm test", { passed: false, output: "killed", durationMs: 50, timedOut: true, timeoutMs: 50 }, "s-claim-timeout");
+const timeoutClaimCheck = checkCompletionClaims("All tests pass.", { sessionID: "s-claim-timeout" });
+check(
+	"a timed-out verification is not filed as a failing one",
+	timeoutClaimCheck.evidenceState === "timed-out" &&
+		String(timeoutClaimCheck.reason).includes("did not finish within 50ms") &&
+		!String(timeoutClaimCheck.reason).includes("FAILED"),
+);
+
 // Stale evidence: passing verification, then a mutation, then claim -> stale-pass
 resetVerifyState();
 recordVerifyResult("npm test", { passed: true, output: "ok" }, "s-claim-stale");
