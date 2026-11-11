@@ -19,18 +19,95 @@ type ContinuationState = {
 export type RalphOutcome = "running" | "completed" | "blocked" | "budget_exhausted" | "user_stopped";
 const states = new WeakMap<object, Map<string, ContinuationState>>();
 
+/**
+ * Whether the active client is the V2 shim, which can carry `delivery` and
+ * `resume` on a synthetic continuation. `session.synthetic` is the
+ * discriminator: the V2 shim supplies it, and the V1 SDK client does not
+ * declare it. `session.todo` is required alongside it only because this module
+ * reads todos through the same surface, so a client missing it cannot be the
+ * V2 shim for our purposes.
+ */
+function isV2Host(): boolean {
+	const session = getSdkClient()?.session as { synthetic?: unknown; todo?: unknown } | undefined;
+	return typeof session?.synthetic === "function" && typeof session?.todo === "function";
+}
+
 export async function waitForSessionTitle(sessionID: string): Promise<void> {
 	const session = getSdkClient()?.session;
 	if (typeof session?.get !== "function") return;
 	for (let attempt = 0; attempt < TITLE_SETTLE_ATTEMPTS; attempt++) {
+		// Register the wake-up BEFORE reading, then release it once the read is
+		// done. A rename that commits during the read is therefore still
+		// observed: registering afterwards would let it land in the gap between
+		// the read and the registration, which reads as "not yet renamed" and
+		// costs a whole extra interval even though the title already settled.
+		const wait = beginRenameWait(sessionID);
+		let settled = false;
 		try {
 			const current = (await session.get({ path: { id: sessionID } }))?.data;
-			if (current?.parentID || typeof current?.title !== "string" || !DEFAULT_SESSION_TITLE.test(current.title)) return;
+			settled = Boolean(current?.parentID) || typeof current?.title !== "string" || !DEFAULT_SESSION_TITLE.test(current.title);
 		} catch {
+			wait.cancel();
 			return;
 		}
-		if (attempt + 1 < TITLE_SETTLE_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, TITLE_SETTLE_MS));
+		if (settled) {
+			wait.cancel();
+			return;
+		}
+		if (attempt + 1 >= TITLE_SETTLE_ATTEMPTS) {
+			wait.cancel();
+			return;
+		}
+		await wait.promise;
 	}
+}
+
+/**
+ * A pending wait for one session's title, resolved by `session.renamed` or by
+ * one poll interval elapsing.
+ *
+ * The poll exists because the host generates a title asynchronously and a
+ * continuation sent too early can be titled with the placeholder. `title` is a
+ * model-request hook, so it runs *before* the title is written and cannot
+ * report that the write happened. `session.renamed` is delivered when it does,
+ * so the normal case ends as soon as the title commits while the worst case
+ * stays the old interval. A host that never emits the event keeps the old
+ * timing exactly.
+ */
+function beginRenameWait(sessionID: string): { promise: Promise<void>; cancel: () => void } {
+	const waiters = renaming.get(sessionID) ?? new Set<() => void>();
+	renaming.set(sessionID, waiters);
+	let finish!: () => void;
+	const promise = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	let settled = false;
+	const done = (): void => {
+		if (settled) return;
+		settled = true;
+		waiters.delete(done);
+		if (waiters.size === 0) renaming.delete(sessionID);
+		clearTimeout(timer);
+		finish();
+	};
+	waiters.add(done);
+	// A plain timer, not `unref`: an unref'd timer lets the process exit while
+	// this promise is still pending, which would drop the wait.
+	const timer = setTimeout(done, TITLE_SETTLE_MS);
+	return { promise, cancel: done };
+}
+
+/** Named `renaming` rather than `sessions` to read as the event, not the store. */
+const renaming = new Map<string, Set<() => void>>();
+
+/**
+ * Wake any wait for this session's title. Called from the `session.renamed`
+ * subscription; a session with no waiter is a no-op.
+ */
+export function notifySessionRenamed(sessionID: string): void {
+	const waiters = renaming.get(sessionID);
+	if (!waiters) return;
+	for (const waiter of [...waiters]) waiter();
 }
 
 function getState(): ContinuationState | undefined {
@@ -95,17 +172,34 @@ export async function continueUnfinishedSession(sessionID: string, settleTitle =
 			: "";
 
 		try {
-			await session.promptAsync({
-				path: { id: sessionID },
-				body: {
-					messageID,
-					parts: [{
-						type: "text",
-						text: `Workflow Guard: unfinished todos remain. Continue working through them.${tasksSummary}\nIf you need user input, use the question tool instead of ending the run. Check guard_status for outstanding verification/review requirements, and guard_review_rubric before final completion.`,
-						synthetic: true,
-					}],
-				},
-			});
+			// Delivery and resume are stated explicitly so a V2 synthetic
+			// continuation does not depend on host defaults. `queue` keeps it in
+			// the session's inbox instead of steering an in-flight turn, and
+			// `resume: true` starts a run when the session is idle.
+			//
+			// The fields are V2-only. The V1 SDK body type declares neither
+			// (`SessionPromptAsyncData` in @opencode-ai/sdk), so adding them
+			// there would send unmodelled fields to a strict server. The V2
+			// client shim reads them off this same object, so the values travel
+			// without changing the V1 request shape.
+			const promptBody: {
+				messageID: string;
+				parts: Array<{ type: "text"; text: string; synthetic?: boolean }>;
+				delivery?: "steer" | "queue";
+				resume?: boolean;
+			} = {
+				messageID,
+				parts: [{
+					type: "text" as const,
+					text: `Workflow Guard: unfinished todos remain. Continue working through them.${tasksSummary}\nIf you need user input, use the question tool instead of ending the run. Check guard_status for outstanding verification/review requirements, and guard_review_rubric before final completion.`,
+					synthetic: true,
+				}],
+			};
+			if (isV2Host()) {
+				promptBody.delivery = "queue";
+				promptBody.resume = true;
+			}
+			await session.promptAsync({ path: { id: sessionID }, body: promptBody });
 			return true;
 		} catch {
 			state.counts.set(sessionID, count);
