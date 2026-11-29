@@ -54,6 +54,7 @@ export async function guardToolCall(
 			? {
 					command: lastVerify.command,
 					passed: lastVerify.passed,
+					timedOut: lastVerify.timedOut === true,
 					fresh: lastVerify.timestamp >= lastMutationTimestamp,
 					durationMs: lastVerify.durationMs,
 				}

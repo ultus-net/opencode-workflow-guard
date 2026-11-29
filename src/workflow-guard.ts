@@ -245,6 +245,7 @@ import {
 	resolveVerifyTimeoutMs,
 	runVerify,
 	snipVerifyOutput,
+	formatTimeoutLimit,
 	getCurrentGitCommitHash,
 	getGitStatusSummary,
 	getGitWorktreeFingerprint,
@@ -257,6 +258,7 @@ export {
 	resolveVerifyTimeoutMs,
 	runVerify,
 	snipVerifyOutput,
+	formatTimeoutLimit,
 	getCurrentGitCommitHash,
 	getGitStatusSummary,
 	getGitWorktreeFingerprint,
@@ -679,7 +681,7 @@ export const WorkflowGuard: V1Plugin = async (ctx: Parameters<V1Plugin>[0]) => {
 				];
 				if (lastV) {
 					stateLines.push(
-						`- Test Verification: ${lastV.passed ? "PASSED" : "FAILED"} (${lastV.command})${lastV.commitHash ? ` at commit ${lastV.commitHash.slice(0, 7)}` : ""}`,
+						`- Test Verification: ${lastV.passed ? "PASSED" : lastV.timedOut ? `TIMED OUT within ${formatTimeoutLimit(lastV.timeoutMs)} (result unknown, not a failing test)` : "FAILED"} (${lastV.command})${lastV.commitHash ? ` at commit ${lastV.commitHash.slice(0, 7)}` : ""}`,
 					);
 				}
 				if (lastR) {

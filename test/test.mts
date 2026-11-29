@@ -1968,6 +1968,20 @@ writeFileSync(timeoutArgs.filePath, "after");
 const timeoutOutput = { title: "edit", output: "edited", metadata: {} };
 await validatorAfter?.({ tool: "edit", sessionID: "s-validator", callID: "validator-4", args: timeoutArgs }, timeoutOutput);
 check("post-edit validator timeout is bounded and reported", timeoutOutput.output.includes("timed out"));
+// A validator killed at its limit did not fail. Naming it a failure sends the
+// agent debugging a check that never reached an assertion, and the fix is a
+// longer validator timeout. Both validators match timeout.ts, so the genuine
+// `**/*.ts` failure appears in the same message; assert on the timed-out
+// validator's own line rather than on the message as a whole.
+const timeoutValidatorLine = timeoutOutput.output
+	.split("\n")
+	.find((line) => line.includes("Post-edit validator") && line.includes("setTimeout"));
+check(
+	"post-edit validator timeout names the limit instead of claiming a failed check",
+	Boolean(timeoutValidatorLine) &&
+		timeoutValidatorLine!.includes("did not finish within 25ms") &&
+		!timeoutValidatorLine!.includes("failed"),
+);
 
 writeFileSync(join(validatorDir, "patched-a.ts"), "before");
 writeFileSync(join(validatorDir, "patched-b.ts"), "before");
@@ -2794,6 +2808,24 @@ check(
 check(
 	"verification timeout names the user as the actor for a limit the agent cannot raise",
 	String(timeoutFinalRes).includes("Only the user can raise the limit") && String(timeoutFinalRes).includes(".jsonc"),
+);
+// The tail is rendered by the verify engine, the reason by the dispatcher.
+// Two formatters meant the reason said 50ms while the tail said "after 0s",
+// which reads as no limit at all. One formatter, asserted at both ends.
+check(
+	"a timed-out tail names the same limit at the same precision as the reason",
+	String(timeoutFinalRes).includes("Verification timed out after 50ms") &&
+		!String(timeoutFinalRes).includes("timed out after 0s"),
+);
+// The tail is also snipped, and the snipper used to label it "all tests
+// passing" because a timeout was routed down the pass branch. A killed suite
+// is not a passing suite, and this is the same message the agent reads. The
+// omission marker only appears once the snipper has more lines than its budget,
+// so the positive label is pinned by the snip unit check above; here the
+// invariant is that no claim of passing can appear on this path at all.
+check(
+	"a timed-out tail never claims the killed suite passed",
+	!String(timeoutFinalRes).includes("all tests passing"),
 );
 // Machine consumers (audit, evidence, the V2 seat) branch on the code, not the
 // prose, so pin the timeout's own code rather than only its message.
@@ -4028,6 +4060,15 @@ const statusResult = await customPlugin.tool?.guard_status?.execute({}, {} as an
 check("guard_status executes and returns JSON string", typeof statusResult === "string" && statusResult.includes("workspaceRoot"));
 const parsedStatus = JSON.parse(statusResult as string);
 check("guard_status exposes subject-bound evidence references", parsedStatus.lastVerify === null || (typeof parsedStatus.lastVerify.evidenceId === "string" && typeof parsedStatus.lastVerify.fresh === "boolean"));
+// guard_status is the machine-readable half the agent reads before finalizing.
+// A timed-out run must not read as a failing one there either.
+recordVerifyResult("npm test", { passed: false, output: "killed", durationMs: 50, timedOut: true }, undefined, root);
+const timeoutStatus = JSON.parse(String(await customPlugin.tool?.guard_status?.execute({}, {} as any)));
+check(
+	"guard_status marks a timed-out verification as timedOut rather than a failure",
+	timeoutStatus.lastVerify?.timedOut === true && timeoutStatus.lastVerify?.passed === false,
+);
+resetVerifyState();
 check("guard_status exposes effective operation profile without TUI state", parsedStatus.projectConfig.profile === "interactive" && typeof parsedStatus.projectConfig.recoveryCheckpoints === "boolean");
 check("guard_status exposes disabled-by-default Ralph accountability state", parsedStatus.ralph?.enabled === false && parsedStatus.ralph?.maxIterations === 10 && parsedStatus.ralph?.outcome === null);
 check("guard_status exposes bounded outstanding requirements", Array.isArray(parsedStatus.outstandingRequirements) && parsedStatus.outstandingRequirements.every((requirement: unknown) => ["verification", "review", "documentation"].includes(String(requirement))));
@@ -5864,12 +5905,22 @@ check("read on .env file returns blocked message with masked variable schema hin
 
 // Feature 2: Verification output snipping
 const verbosePassingLogs = Array.from({ length: 100 }, (_, i) => `PASS: test #${i} passed successfully`).join("\n");
-const snippedPass = snipVerifyOutput(verbosePassingLogs, true, 20);
+const snippedPass = snipVerifyOutput(verbosePassingLogs, "passed", 20);
 check("snipVerifyOutput truncates verbose passing logs", snippedPass.includes("lines omitted") && snippedPass.split("\n").length < 30);
 
 const verboseFailingLogs = Array.from({ length: 80 }, (_, i) => i === 40 ? "FAIL: AssertionError: expected true to be false\n    at Object.<anonymous> (test.ts:42:1)" : `info log line ${i}`).join("\n");
-const snippedFail = snipVerifyOutput(verboseFailingLogs, false, 20);
+const snippedFail = snipVerifyOutput(verboseFailingLogs, "failed", 20);
 check("snipVerifyOutput preserves failure keywords on fail", snippedFail.includes("AssertionError") || snippedFail.includes("FAIL:"));
+// A run that never finished proved nothing. Snipping it as passing printed
+// "all tests passing" about a suite that was killed; snipping it as failing
+// printed a "Verification Failed" header nobody observed. Both are false
+// statements about the same evidence, so the third outcome is its own label.
+const verboseTimedOutLogs = Array.from({ length: 100 }, (_, i) => `info log line ${i}`).join("\n");
+const snippedTimeout = snipVerifyOutput(verboseTimedOutLogs, "unknown", 20);
+check(
+	"snipVerifyOutput does not claim a timed-out run passed or failed",
+	!snippedTimeout.includes("all tests passing") && !snippedTimeout.includes("Verification Failed") && snippedTimeout.includes("outcome unknown"),
+);
 
 // Feature 3: Git snapshot & mutation counts
 check("getCurrentGitCommitHash returns commit string in git repo", typeof getCurrentGitCommitHash(conflictRepo) === "string");
@@ -5894,6 +5945,26 @@ check("compaction context includes subagent session & parent attribution", compa
 check("compaction context includes Operational Guard State header", compactText.includes("Operational Guard State"));
 check("compaction context includes Git Branch status", compactText.includes("Git Branch:"));
 check("compaction context includes Test Verification status", compactText.includes("Test Verification:"));
+// A timed-out run is not a failing run in the compacted context either. The
+// summary is what a post-compaction agent reads first, so "FAILED" there sends
+// it hunting for an assertion that never ran.
+recordVerifyResult("npm test", { passed: false, output: "killed", durationMs: 50, timedOut: true, timeoutMs: 50 }, "s-active");
+const timeoutCompactingContext: { context: string[] } = { context: [] };
+if (typeof compactSubagentFn === "function") {
+	await compactSubagentFn({ sessionID: "s-active" } as any, timeoutCompactingContext as any);
+}
+const timeoutCompactText = timeoutCompactingContext.context[0] ?? "";
+check(
+	"compaction context reports a timed-out verification as unknown, not failed",
+	timeoutCompactText.includes("Test Verification: TIMED OUT") && !timeoutCompactText.includes("Test Verification: FAILED"),
+);
+// The limit travels with the outcome, so the summary names it at the precision
+// it was set rather than rounding a sub-second limit to "0s".
+check(
+	"compaction context names the limit that was hit at its own precision",
+	timeoutCompactText.includes("TIMED OUT within 50ms"),
+);
+recordVerifyResult("npm test", { passed: true, output: "ok" }, "s-active");
 check("compaction context includes Secondary Review status", compactText.includes("Secondary Review:"));
 const unrelatedCompactingContext: { context: string[] } = { context: [] };
 if (typeof compactSubagentFn === "function") {
@@ -6922,6 +6993,19 @@ resetVerifyState();
 recordVerifyResult("npm test", { passed: false, output: "1 failed" }, "s-claim-fail");
 const failCheck = checkCompletionClaims("All tests pass.", { sessionID: "s-claim-fail" });
 check("failing verification contradicts the claim", failCheck.evidenceState === "failing" && typeof failCheck.reason === "string");
+
+// A timed-out run proved nothing, so it must not be filed as a failure. The
+// audit trail is where this surfaces: a timeout journaled as "failing" tells a
+// reader an assertion broke when nothing ran to completion.
+resetVerifyState();
+recordVerifyResult("npm test", { passed: false, output: "killed", durationMs: 50, timedOut: true, timeoutMs: 50 }, "s-claim-timeout");
+const timeoutClaimCheck = checkCompletionClaims("All tests pass.", { sessionID: "s-claim-timeout" });
+check(
+	"a timed-out verification is not filed as a failing one",
+	timeoutClaimCheck.evidenceState === "timed-out" &&
+		String(timeoutClaimCheck.reason).includes("did not finish within 50ms") &&
+		!String(timeoutClaimCheck.reason).includes("FAILED"),
+);
 
 // Stale evidence: passing verification, then a mutation, then claim -> stale-pass
 resetVerifyState();

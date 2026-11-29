@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { getProjectConfig } from "../lib/state.ts";
-import { runVerify, snipVerifyOutput } from "../lib/verify.ts";
+import { formatTimeoutLimit, runVerify, snipVerifyOutput } from "../lib/verify.ts";
 import { extractPatchPaths } from "./boundary.ts";
 
 export interface FileSnapshot {
@@ -69,7 +69,12 @@ export async function runPostEditValidators(root: string, before: FileSnapshot):
 		const timeoutMs = validator.timeoutMs ?? 30_000;
 		const result = await runVerify(validator.command, root, timeoutMs);
 		if (!result.passed) {
-			failures.push(`[workflow-guard] Post-edit validator failed for ${relativePath}: ${validator.command}\n${snipVerifyOutput(result.output, false)}`);
+			// A validator that never finished is not a failed validator. Say
+			// which one happened, or the agent debugs a check that never ran.
+			const outcome = result.timedOut === true
+				? `did not finish within ${formatTimeoutLimit(result.timeoutMs)}`
+				: "failed";
+			failures.push(`[workflow-guard] Post-edit validator ${outcome} for ${relativePath}: ${validator.command}\n${snipVerifyOutput(result.output, result.timedOut === true ? "unknown" : "failed")}`);
 		}
 	}
 	return failures.length ? failures.join("\n\n") : undefined;

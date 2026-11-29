@@ -73,20 +73,36 @@ export function verifyCommandSource(root: string): VerifyCommandSource {
 }
 
 /**
+ * What a verification run proved. `unknown` is the timeout outcome: the command
+ * never finished, so it is evidence of neither passing nor failing work.
+ */
+export type VerifyOutcome = "passed" | "failed" | "unknown";
+
+/**
  * Truncates and snips verification stdout/stderr for token efficiency.
  * When a test suite or compiler passes, verbose log lines are trimmed to a
  * concise summary. When it fails, failure context, error markers, and stack
  * traces are prioritized.
+ *
+ * A timed-out run gets its own label. Borrowing the passing label told the agent
+ * "all tests passing" about a suite that never finished, and borrowing the
+ * failing one invented a failure that does not exist.
  */
-export function snipVerifyOutput(output: string, passed: boolean, maxLines = 40): string {
+export function snipVerifyOutput(output: string, outcome: VerifyOutcome, maxLines = 40): string {
 	if (!output) return "(no output)";
 	const lines = output.trim().split("\n");
 	if (lines.length <= maxLines) return output.trim();
 
-	if (passed) {
-		const head = lines.slice(0, 5).join("\n");
+	const head = lines.slice(0, 5).join("\n");
+
+	if (outcome === "passed") {
 		const tail = lines.slice(-15).join("\n");
 		return `${head}\n... [${lines.length - 20} lines omitted - all tests passing] ...\n${tail}`;
+	}
+
+	if (outcome === "unknown") {
+		const tail = lines.slice(-20).join("\n");
+		return `${head}\n... [${lines.length - 25} lines omitted - outcome unknown, the run did not finish] ...\n${tail}`;
 	}
 
 	const errorLines: string[] = [];
@@ -96,7 +112,6 @@ export function snipVerifyOutput(output: string, passed: boolean, maxLines = 40)
 		}
 	}
 
-	const head = lines.slice(0, 5).join("\n");
 	const tail = lines.slice(-20).join("\n");
 	const errorSummary = errorLines.slice(-15).join("\n");
 
@@ -250,6 +265,22 @@ export function resolveVerifyTimeoutMs(root: string): number {
 	return typeof configured === "number" && Number.isFinite(configured) && configured > 0 ? configured : 30_000;
 }
 
+/**
+ * Render a verification timeout limit for anything the agent reads.
+ *
+ * Sub-second limits are exercised by tests, and a bare `Math.round(ms/1000)`
+ * reports those as "0s", which reads as no limit at all. Both the block reason
+ * and the timed-out output tail render through here so they cannot disagree.
+ *
+ * The non-finite fallback is defensive only: `timedOut`/`timeoutMs` are set in
+ * one place, from the same argument Node coerced into a valid timer delay, so a
+ * real timeout always carries a finite positive value here.
+ */
+export function formatTimeoutLimit(timeoutMs: number | undefined): string {
+	if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return "the verification timeout";
+	return timeoutMs < 1000 ? `${timeoutMs}ms` : `${Math.round(timeoutMs / 1000)}s`;
+}
+
 export interface VerifyRun {
 	passed: boolean;
 	output: string;
@@ -264,6 +295,13 @@ export interface VerifyRun {
 	timedOut?: boolean;
 	timeoutMs?: number;
 }
+
+/**
+ * The part of a verification run that gets recorded as evidence. `timeoutMs`
+ * travels with `timedOut` so a summary can name the limit at its own precision
+ * instead of guessing at it.
+ */
+export type VerifyOutcomeFields = Pick<VerifyRun, "passed" | "output" | "timedOut" | "timeoutMs"> & { durationMs?: number };
 
 export async function runVerify(
 	command: string,
@@ -326,7 +364,7 @@ export async function runVerify(
 			void terminateProcessTree(child.pid, () => child.kill("SIGKILL")).finally(() => {
 				resolve({
 					passed: false,
-					output: output + `\n(Verification timed out after ${Math.round(timeoutMs / 1000)}s)`,
+					output: output + `\n(Verification timed out after ${formatTimeoutLimit(timeoutMs)})`,
 					durationMs: Date.now() - start,
 					timedOut: true,
 					timeoutMs,
