@@ -107,7 +107,9 @@ import {
 	resolveSessionBoundWorkspace,
 	resolveEffectiveWorkspace,
 } from "./lib/state.ts";
-import { findGitRoot, isSameGitRepo, loadProjectConfig, reloadProjectConfig, stripJsonComments } from "./lib/project-config.ts";
+import { existingProjectConfigPath, findGitRoot, isSameGitRepo, loadProjectConfig, reloadProjectConfig, stripJsonComments } from "./lib/project-config.ts";
+
+export { existingProjectConfigPath };
 
 export {
 	setWorkspaceRoot,
@@ -248,6 +250,7 @@ import {
 	getGitStatusSummary,
 	getGitWorktreeFingerprint,
 	getTrackedWorktreeFingerprint,
+	verifyCommandSource,
 } from "./lib/verify.ts";
 
 export {
@@ -260,6 +263,7 @@ export {
 	getGitStatusSummary,
 	getGitWorktreeFingerprint,
 	getTrackedWorktreeFingerprint,
+	verifyCommandSource,
 };
 export type { VerifyRun } from "./lib/verify.ts";
 
@@ -323,6 +327,7 @@ import {
 	findWorktreeForBranch,
 	parseGitInvocation,
 	prSourceBranch,
+	purgesMergedRemoteBranches,
 } from "./policies/git.ts";
 
 export {
@@ -333,6 +338,7 @@ export {
 	findWorktreeForBranch,
 	parseGitInvocation,
 	prSourceBranch,
+	purgesMergedRemoteBranches,
 };
 
 import {
@@ -350,6 +356,14 @@ export { isProtectedPath };
 import { isSecretPath, secretIn, isEnvFilePath, generateMaskedEnvSchema } from "./policies/secrets.ts";
 
 export { isSecretPath, isEnvFilePath, generateMaskedEnvSchema };
+
+import { isAllowedScratchTarget } from "./policies/boundary.ts";
+
+export { isAllowedScratchTarget, OPENCODE_SCRATCH_DIR };
+
+import { DEFAULT_FILE_CLAIM_TTL_MS, fileClaimTtlMs } from "./policies/file-claims.ts";
+
+export { DEFAULT_FILE_CLAIM_TTL_MS, fileClaimTtlMs };
 
 import {
 	extractInterpreterPayload,
@@ -375,6 +389,10 @@ import { checkSweepingClaims } from "./policies/sweeping-claims.ts";
 
 export { checkSweepingClaims };
 
+import { DELEGATION_REASON, delegationSpawnIn } from "./policies/delegation.ts";
+
+export { DELEGATION_REASON, delegationSpawnIn };
+
 import {
 	clearLiveDocsFloor,
 	isResearchTool,
@@ -387,6 +405,7 @@ export { isResearchTool, liveDocsGatingReason };
 
 export { sendDesktopNotification } from "./policies/shell-safety.ts";
 export { checkInteractiveTtyCommand, checkPackageHygiene, escapeAppleScriptString };
+export { shellHasSudoWrapper } from "./lib/shell.ts";
 
 function logObservation(client: unknown, message: string): void {
 	try {

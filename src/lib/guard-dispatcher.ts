@@ -45,13 +45,14 @@ import {
 	snipVerifyOutput,
 	formatTimeoutLimit,
 } from "./verify.ts";
-import { detectShellMutation, extractPatchPaths, foreignSegmentMutationReason, guardShellMutation, hasUnresolvableVariable, isEnvironmentScratchTarget, isPathOutsideWorkspace, nestedPayloadMutationReason, OPENCODE_SCRATCH_DIR } from "../policies/boundary.ts";
+import { detectShellMutation, extractPatchPaths, foreignSegmentMutationReason, guardShellMutation, hasUnresolvableVariable, isAllowedScratchTarget, isEnvironmentScratchTarget, isPathOutsideWorkspace, linkedWorktreeMismatchReason, nestedPayloadMutationReason, OPENCODE_SCRATCH_DIR } from "../policies/boundary.ts";
 import { branchHasChangelogChange, checkLockfileSync, hasPrCreateInvocation, prBodyHasLiteralLineBreakEscapes, prBodyIncludesChangelog } from "../policies/changelog.ts";
 import { extractEditContent, liveMutationIn } from "../policies/destructive.ts";
 import { branchHasDocumentationChange } from "../policies/docs.ts";
 import { claimFiles, fileClaimConflictReason, releaseStaleFileClaims } from "../policies/file-claims.ts";
 import {
 	GIT_BRANCH_CREATE_RE,
+	GIT_PULL_RE,
 	GIT_WRITE_RE,
 	PUSH_TO_MAIN_RE,
 	branchGuardReason,
@@ -63,13 +64,17 @@ import {
 	hasUnsafeGitAlias,
 	isBranchAlreadyMergedOrClosed,
 	isGitTreeWriteText,
+	isMergedLocalBranchDeletion,
+	isProtectedBranchFastForward,
 	normalizeGitCommands,
 	onProtectedBranch,
 	parseGitInvocation,
 	prSourceBranch,
+	purgesMergedRemoteBranches,
 	pushedProtectedBranchIn,
 	tagRefspecIn,
 } from "../policies/git.ts";
+import { DELEGATION_REASON, delegationSpawnIn } from "../policies/delegation.ts";
 import { extractInterpreterPayload, outsideWritePathInPayload, secretPathInPayload, writePathsInPayload } from "../policies/interpreter.ts";
 import { mcpMutationTool } from "../policies/mcp.ts";
 import { editTargets } from "../policies/post-edit-validation.ts";
@@ -83,12 +88,12 @@ import {
 	effectiveTodos,
 	fetchSessionTodos,
 	hasActiveTodo,
+	inspectTodoLifecycle,
 	readOnlyTodoCompletions,
 	recordTodoTaskStarts,
 	subagentMutationBudgetReason,
 	todoCompletionBlockReason,
 	unverifiedTodoCompletions,
-	validateTodoLifecycle,
 } from "../policies/todo.ts";
 import { recordedTodoCapability, reportTodoGateFailOpen } from "./v2-todo.ts";
 
@@ -215,10 +220,10 @@ export async function guardToolCallImpl(
 		if (Array.isArray(rawTodos)) {
 			const newTodos = rawTodos;
 			const existingTodos = context?.sessionID ? await fetchSessionTodos(context.sessionID) : undefined;
-			const err = validateTodoLifecycle(newTodos, existingTodos);
-			if (err) {
-				logPolicyBlock(`[workflow-guard] ${err}`);
-				return block("todo", "todo_lifecycle", err);
+			const lifecycle = inspectTodoLifecycle(newTodos, existingTodos);
+			if (lifecycle.error) {
+				logPolicyBlock(`[workflow-guard] ${lifecycle.error}`);
+				return block("todo", "todo_lifecycle", lifecycle.error);
 			}
 			// Per-task completion evidence. Every task may enter `completed`
 			// only after the session mutated inside that task's window. The
@@ -228,7 +233,7 @@ export async function guardToolCallImpl(
 			if (context?.sessionID) {
 				const starts = todoTaskStarts(context.sessionID);
 				const total = getSessionMutationCount(context.sessionID);
-				const unverified = unverifiedTodoCompletions(existingTodos, newTodos, starts, total);
+				const unverified = unverifiedTodoCompletions(existingTodos, newTodos, starts, total, lifecycle.refinements);
 				if (unverified.length > 0) {
 					const reason = todoCompletionBlockReason(unverified);
 					logPolicyBlock(`[workflow-guard] ${reason}`);
@@ -285,7 +290,18 @@ export async function guardToolCallImpl(
 			// Only an accepted write becomes the task list, so task windows move
 			// and read-only marker use is journaled after every gate has passed.
 			if (context?.sessionID && !context.simulate) {
-				recordTodoTaskStarts(todoTaskStarts(context.sessionID), existingTodos, newTodos, getSessionMutationCount(context.sessionID));
+				recordTodoTaskStarts(todoTaskStarts(context.sessionID), existingTodos, newTodos, getSessionMutationCount(context.sessionID), lifecycle.refinements);
+				if (lifecycle.refinements.length > 0) {
+					audit({
+						ts: new Date().toISOString(),
+						sessionID: context.sessionID,
+						tool: "todowrite",
+						decision: "allow",
+						phase: "event",
+						reason: "todo_refined",
+						input: { refinements: lifecycle.refinements.map(({ from, to }) => ({ from, to })) },
+					});
+				}
 				if (readOnlyCompleted.length > 0) {
 					audit({
 						ts: new Date().toISOString(),
@@ -325,6 +341,7 @@ export async function guardToolCallImpl(
 					logPolicyBlock(`[workflow-guard] blocked apply_patch: secret file path ${patchPath}`);
 					return block("secrets", "secret_write", `Blocked: modifying secret file '${patchPath}' directly is not permitted.`);
 				}
+				if (isAllowedScratchTarget(patchPath, currentRoot, context?.sessionID)) continue;
 				if (isPathOutsideWorkspace(patchPath, currentRoot)) {
 					logPolicyBlock(`[workflow-guard] blocked apply_patch: patch target escapes workspace: ${patchPath}`);
 					return block(
@@ -333,22 +350,27 @@ export async function guardToolCallImpl(
 						hasUnresolvableVariable(patchPath)
 							? `Blocked: patch targets file '${patchPath}', which contains an unresolvable variable reference; indeterminate destinations are treated as outside the workspace root (${currentRoot}). Use a literal workspace-relative path.`
 							: isEnvironmentScratchTarget(patchPath, currentRoot)
-								? `Blocked: patch targets file '${patchPath}' under ${OPENCODE_SCRATCH_DIR}, the environment scratch directory the workspace boundary does not cover; write scratch as an untracked file inside the workspace root (${currentRoot}) instead (for example .tmp-notes.md).`
+								? context?.sessionID
+									? `Blocked: patch targets file '${patchPath}' is under ${OPENCODE_SCRATCH_DIR} but does not resolve inside it (a symlink leaves the directory, or the root is not a real directory), so the scratch allowance does not cover it. Use a real path inside that directory or inside the workspace root (${currentRoot}).`
+									: `Blocked: patch targets file '${patchPath}' under ${OPENCODE_SCRATCH_DIR}, the environment scratch directory the workspace boundary does not cover without a session; write scratch as an untracked file inside the workspace root (${currentRoot}) instead (for example .tmp-notes.md).`
 								: `Blocked: patch targets file '${patchPath}' outside workspace root (${currentRoot}).`,
 					);
 				}
 			}
 		}
-		if (target && isPathOutsideWorkspace(target, currentRoot)) {
+		if (target && isPathOutsideWorkspace(target, currentRoot) && !isAllowedScratchTarget(target, currentRoot, context?.sessionID)) {
 			logPolicyBlock(`[workflow-guard] blocked ${toolName}: path escapes workspace: ${target}`);
+			const mismatch = linkedWorktreeMismatchReason(target, currentRoot);
 			return block(
 				"boundary",
 				"workspace_escape",
 				hasUnresolvableVariable(target)
 					? `Blocked: file path '${target}' contains an unresolvable variable reference, so the boundary treats it as outside the workspace root (${currentRoot}). Use a literal workspace-relative path; all changes must stay within the workspace.`
 					: isEnvironmentScratchTarget(target, currentRoot)
-						? `Blocked: file path '${target}' is under ${OPENCODE_SCRATCH_DIR}, the environment scratch directory the workspace boundary does not cover; write scratch as an untracked file inside the workspace root (${currentRoot}) instead (for example .tmp-notes.md).`
-						: `Blocked: file path '${target}' escapes workspace root (${currentRoot}). All changes must stay within the workspace.`,
+						? context?.sessionID
+							? `Blocked: file path '${target}' is under ${OPENCODE_SCRATCH_DIR} but does not resolve inside it (a symlink leaves the directory, or the root is not a real directory), so the scratch allowance does not cover it. Use a real path inside that directory or inside the workspace root (${currentRoot}).`
+							: `Blocked: file path '${target}' is under ${OPENCODE_SCRATCH_DIR}, the environment scratch directory the workspace boundary does not cover without a session; write scratch as an untracked file inside the workspace root (${currentRoot}) instead (for example .tmp-notes.md).`
+						: mismatch ?? `Blocked: file path '${target}' escapes workspace root (${currentRoot}). All changes must stay within the workspace.`,
 			);
 		}
 		for (const content of extractEditContent(input)) {
@@ -404,9 +426,14 @@ export async function guardToolCallImpl(
 				return block("todo", "mutation_budget", reason);
 			}
 		}
+		const editPaths = editTargets(input, currentRoot);
+		// Scratch writes are sanctioned but are not repository mutations: they
+		// must not need a prior read, claim a file against another session, or
+		// count toward task completion evidence.
+		const trackedPaths = editPaths.filter((path) => !isAllowedScratchTarget(path, currentRoot, context?.sessionID));
 		if (context?.sessionID) {
 			if (toolName === "edit" || toolName === "write") {
-				for (const path of editTargets(input, currentRoot)) {
+				for (const path of trackedPaths) {
 					const staleReason = staleWriteReason(path, context.sessionID);
 					if (staleReason) {
 						logPolicyBlock(`[workflow-guard] ${staleReason}`);
@@ -414,22 +441,22 @@ export async function guardToolCallImpl(
 					}
 				}
 			}
-			const targets = editTargets(input, currentRoot);
+			const targets = trackedPaths;
 			if (!context.simulate) {
 				// A missed idle release can leave a finished session's claims
 				// behind; release provably stale ones before claiming. The
 				// simulate path (guard_why) stays read-only.
-				await releaseStaleFileClaims(targets, context.sessionID);
+				await releaseStaleFileClaims(targets, context.sessionID, currentRoot);
 			}
 			const claimReason = context.simulate
-				? fileClaimConflictReason(targets, context.sessionID)
+				? fileClaimConflictReason(targets, context.sessionID, currentRoot)
 				: context.callID ? claimFiles(targets, context.sessionID, context.callID) : undefined;
 			if (claimReason) {
 				logPolicyBlock(`[workflow-guard] ${claimReason}`);
 				return block("file-claims", "file_claim_conflict", claimReason);
 			}
 		}
-		if (!context?.simulate) recordMutation(await effectiveTodoOwnerSessionID(context?.sessionID), context?.sessionID);
+		if (!context?.simulate && trackedPaths.length > 0) recordMutation(await effectiveTodoOwnerSessionID(context?.sessionID), context?.sessionID);
 		return allow();
 	}
 
@@ -469,6 +496,11 @@ export async function guardToolCallImpl(
 			logPolicyBlock(`[workflow-guard] blocked package supply-chain violation: ${command.slice(0, 100)}`);
 			return block("shell-safety", "package_hygiene", `Blocked: '${command.slice(0, 60)}' is a ${packageCheck.name}. ${packageCheck.advice}`);
 		}
+		const delegated = delegationSpawnIn(raw);
+		if (delegated) {
+			logPolicyBlock(`[workflow-guard] blocked agent delegation via ${delegated}: ${command.slice(0, 100)}`);
+			return block("delegation", "agent_delegation", DELEGATION_REASON);
+		}
 		const normalizedCommand = normalizeGitCommands(command);
 		if (hasUnsafeGitAlias(command)) return block("git", "unsafe_git_alias", "Blocked: per-invocation Git aliases cannot be used because they can hide guarded Git operations.");
 		// Each segment is judged in the directory it actually runs in. A `cd`
@@ -497,7 +529,7 @@ export async function guardToolCallImpl(
 				`Blocked: the shell's workdir '${requestedShellRoot}' is outside workspace root (${currentRoot}) and is not a linked worktree of this repository, so relative targets cannot be validated against the tree the command would actually change. Run the command from inside the workspace instead.`,
 			);
 		}
-		const foreignSegmentReason = foreignSegmentMutationReason(segmentPlan, currentRoot);
+		const foreignSegmentReason = foreignSegmentMutationReason(segmentPlan, currentRoot, context?.sessionID);
 		if (foreignSegmentReason) {
 			logPolicyBlock(`[workflow-guard] blocked mutation in a directory outside workspace: ${command.slice(0, 120)}`);
 			return block("boundary", "workspace_escape", foreignSegmentReason);
@@ -527,7 +559,13 @@ export async function guardToolCallImpl(
 		}
 		for (const invocation of gitInvocations) {
 			if (tagRefspecIn(`git ${invocation.rest}`, invocation.repoDir)) continue;
-			if (GIT_WRITE_RE.test(`git ${invocation.rest}`) && onProtectedBranch(invocation.repoDir)) {
+			// A fast-forward of a protected branch to its tracked upstream adds no
+			// commit and rewrites none, so it is the one history write that cannot
+			// skip review. Refusing it leaves the checkout stale with no safe way
+			// to sync (#145).
+			const gitText = `git ${invocation.rest}`;
+			const protectedWrite = GIT_WRITE_RE.test(gitText) || GIT_PULL_RE.test(gitText);
+			if (protectedWrite && onProtectedBranch(invocation.repoDir) && !isProtectedBranchFastForward(gitText, invocation.repoDir) && !isMergedLocalBranchDeletion(gitText, invocation.repoDir)) {
 				logPolicyBlock(`[workflow-guard] blocked git write on protected branch: ${command.slice(0, 120)}`);
 				return block("git", "protected_branch", branchGuardReason());
 			}
@@ -575,13 +613,13 @@ export async function guardToolCallImpl(
 		// sees one word, so the top-level walk above cannot see it. Plan from
 		// `raw` for the same reason the top-level walk does: a heredoc body's
 		// own lines are real commands to the shell that consumes it.
-		const nestedTreeReason = nestedPayloadMutationReason(extractInterpreterPayload, writePathsInPayload, raw, shellRoot, currentRoot);
+		const nestedTreeReason = nestedPayloadMutationReason(extractInterpreterPayload, writePathsInPayload, raw, shellRoot, currentRoot, context?.sessionID);
 		if (nestedTreeReason) {
 			logPolicyBlock(`[workflow-guard] blocked nested interpreter mutation outside workspace: ${command.slice(0, 120)}`);
 			return block("boundary", "workspace_escape", nestedTreeReason);
 		}
 		for (const payload of extractInterpreterPayload(raw)) {
-			const outsidePath = outsideWritePathInPayload(payload, currentRoot);
+			const outsidePath = outsideWritePathInPayload(payload, currentRoot, (candidate) => isAllowedScratchTarget(candidate, currentRoot, context?.sessionID));
 			if (outsidePath) {
 				logPolicyBlock(`[workflow-guard] blocked interpreter payload writing outside workspace: ${outsidePath}`);
 				return block(
@@ -592,7 +630,10 @@ export async function guardToolCallImpl(
 						: `Blocked: inline interpreter script targets file '${outsidePath}' outside workspace root (${currentRoot}). All changes must stay within the workspace.`,
 				);
 			}
-			const writePaths = writePathsInPayload(payload);
+			// A scratch write is sanctioned, so it does not need an active todo,
+			// a feature branch, or a mutation record. Repository writes in the
+			// same payload still do.
+			const writePaths = writePathsInPayload(payload).filter((path) => !isAllowedScratchTarget(path, currentRoot, context?.sessionID));
 			if (writePaths.length > 0) {
 				if (context?.agent && isReadOnlyRole(context.agent)) return block("subagent-role", "read_only_role", `Blocked: subagent with read-only role '${context.agent}' cannot perform shell file mutations.`);
 				for (const path of writePaths) if (isProtectedPath(path)) return block("tamper", "protected_path", PROTECTED_PATH_REASON);
@@ -607,6 +648,11 @@ export async function guardToolCallImpl(
 					logPolicyBlock(`[workflow-guard] blocked interpreter payload containing ${liveCheck}`);
 					return block("destructive", "live_mutation_payload", `Blocked: inline interpreter script contains a ${liveCheck}. Interpreter payloads cannot smuggle live destructive commands past the guard.`);
 				}
+			}
+			const delegatedPayload = delegationSpawnIn(payload);
+			if (delegatedPayload) {
+				logPolicyBlock(`[workflow-guard] blocked agent delegation via ${delegatedPayload} in an inline payload`);
+				return block("delegation", "agent_delegation", DELEGATION_REASON);
 			}
 			if (isSettingsTamper(payload)) return block("tamper", "settings_tamper", PROTECTED_PATH_REASON);
 			const secretPath = secretPathInPayload(payload);
@@ -645,8 +691,16 @@ export async function guardToolCallImpl(
 			}
 		}
 		for (const invocation of gitInvocations) {
-			if (!/\bgit\s+push\b/.test(`git ${invocation.rest}`)) continue;
-			if (tagRefspecIn(`git ${invocation.rest}`, invocation.repoDir)) continue;
+			const pushText = `git ${invocation.rest}`;
+			if (!/\bgit\s+push\b/.test(pushText)) continue;
+			if (tagRefspecIn(pushText, invocation.repoDir)) continue;
+			// A push that only deletes remote branches already merged into the
+			// remote default publishes no commit. That is the remote half of the
+			// cleanup a merged PR requires, so neither the protected checkout nor
+			// the merged-current-branch rule has anything to protect. Every other
+			// push, including --prune, --mirror, a forced refspec, and an unmerged
+			// branch, stays blocked below.
+			if (purgesMergedRemoteBranches(pushText, invocation.repoDir)) continue;
 			if (onProtectedBranch(invocation.repoDir)) {
 				logPolicyBlock(`[workflow-guard] blocked push from protected branch: ${command}`);
 				return block("git", "protected_branch", branchGuardReason());

@@ -89,6 +89,7 @@ import {
 	stripJsonComments,
 	extractInterpreterPayload,
 	isBranchAlreadyMergedOrClosed,
+	purgesMergedRemoteBranches,
 	checkMergeConflicts,
 	checkBranchBaseIsUpToDate,
 	findWorktreeForBranch,
@@ -110,7 +111,9 @@ import {
 	getSubagentMutationBudget,
 	isReadOnlyRole,
 	checkInteractiveTtyCommand,
+	shellHasSudoWrapper,
 	checkPackageHygiene,
+	delegationSpawnIn,
 	sendDesktopNotification,
 	escapeAppleScriptString,
 	createGitWorktree,
@@ -152,7 +155,7 @@ import { WorkflowGuardTui, WorkflowGuardTuiV2, formatBadge, readProjectOption, r
 import { scanSessionTodos, toolPartName, detectTodoCapability, recordedTodoCapability, recordTodoCapability, reportTodoGateFailOpen, resetTodoCapabilityForTesting } from "../src/lib/v2-todo.ts";
 import { buildPolicyPosture, renderPolicyPosture } from "../src/lib/policy-posture.ts";
 import { pluginKeyFor, preparePluginUpdate } from "../src/lib/config-writer.mjs";
-import { effectiveTodosWithOwner, isReadOnlyTodo, readOnlyTodoCompletions, recordTodoTaskStarts, todoEvidenceReport, unverifiedTodoCompletions, validateTodoLifecycle } from "../src/policies/todo.ts";
+import { effectiveTodosWithOwner, inspectTodoLifecycle, isReadOnlyTodo, readOnlyTodoCompletions, recordTodoTaskStarts, todoEvidenceReport, unverifiedTodoCompletions, validateTodoLifecycle } from "../src/policies/todo.ts";
 import {
 	LiveDocsResearchFloor,
 	clearLiveDocsFloor,
@@ -172,6 +175,10 @@ import { createHostWorktreePort } from "../src/lib/host-worktree.ts";
 import { validateHostWorktreeDirectory } from "../src/lib/worktree.ts";
 import { guardedTokensFromServerName, listHostMcpServerNames, recordHostMcpServers } from "../src/lib/mcp-inventory.ts";
 import { addGuardedMcpTokens, guardedMcpServers, mcpMutationTool, resetGuardedMcpTokensForTesting } from "../src/policies/mcp.ts";
+import { DEFAULT_FILE_CLAIM_TTL_MS, fileClaimTtlMs } from "../src/policies/file-claims.ts";
+import { OPENCODE_SCRATCH_DIR, isAllowedScratchTarget } from "../src/policies/boundary.ts";
+import { existingProjectConfigPath } from "../src/lib/project-config.ts";
+import { verifyCommandSource } from "../src/lib/verify.ts";
 
 let pass = 0;
 let fail = 0;
@@ -407,6 +414,58 @@ check("completion evidence: a task that is only the marker has no identity and i
 check("lifecycle: appending the read-only marker to a planned task is not a silent deletion", !validateTodoLifecycle([item("Review the diff [read-only]", "completed")], [item("Review the diff", "in_progress")]));
 check("lifecycle: appending the marker to a still-active task retains it", !validateTodoLifecycle([item("Review the diff [read-only]", "in_progress")], [item("Review the diff", "in_progress")]));
 
+// A sharpened task is the same work item, not a dropped one. A removed active
+// task whose tokens all survive in an active successor is a refinement. The
+// three shapes below are lifted from the audit journal's todo_lifecycle reasons.
+check("lifecycle: added wording in a reworded task is a refinement", !validateTodoLifecycle([item("Verify the doc change, pass review, and open its PR", "in_progress")], [item("Verify the doc change and open its PR", "in_progress")]));
+check("lifecycle: a reworded PR task with a new preposition is a refinement", !validateTodoLifecycle([item("Push the branch, open PR for #245 with Fixes #245", "in_progress")], [item("Push the branch, open PR #245 with Fixes #245", "in_progress")]));
+check("lifecycle: a prefixed clause on an existing task is a refinement", !validateTodoLifecycle([item("Re-run review, record verdict, open PR for issue #42 and clean up the branch", "in_progress")], [item("Open PR for issue #42 and clean up the branch", "in_progress")]));
+// The strict boundary still holds: no token superset means no refinement.
+check("lifecycle: an unrelated equal-length replacement still blocks", !!validateTodoLifecycle([item("Run the test suite", "in_progress")], [item("Write the release notes", "in_progress")]));
+check("lifecycle: a removed task with no successor still blocks", !!validateTodoLifecycle([item("other work", "in_progress")], [item("Write the release notes", "in_progress")]));
+check("lifecycle: a one-word reword stays strict", !!validateTodoLifecycle([item("tests", "in_progress")], [item("tests please", "in_progress")]));
+check("lifecycle: one successor cannot absorb two removed tasks", !!validateTodoLifecycle([item("deploy the service", "in_progress")], [item("write the fix, then deploy the service", "in_progress"), item("deploy the service", "in_progress")]));
+
+// A refinement keeps the predecessor's mutation window, so recorded work still
+// vouches for the reworded task. The pairing is the lifecycle verdict's, so the
+// window carry and the completion gate cannot disagree about it.
+const refinePrev = [item("Verify the doc change and open its PR", "in_progress")];
+const refineNext = [item("Verify the doc change, pass review, and open its PR", "in_progress")];
+const refinePairing = inspectTodoLifecycle(refineNext, refinePrev).refinements;
+check("lifecycle: the refinement verdict names its predecessor and successor", refinePairing.length === 1 && refinePairing[0]!.from === "Verify the doc change and open its PR" && refinePairing[0]!.to === "Verify the doc change, pass review, and open its PR");
+const refineStarts = new Map<string, number>();
+recordTodoTaskStarts(refineStarts, undefined, refinePrev, 0);
+recordTodoTaskStarts(refineStarts, refinePrev, refineNext, 3, refinePairing);
+check("refinement: the reworded task inherits the predecessor's window", refineStarts.get("Verify the doc change, pass review, and open its PR") === 0 && !refineStarts.has("Verify the doc change and open its PR"));
+const refinedComplete = [item("Verify the doc change, pass review, and open its PR", "completed")];
+check("refinement: the carried window vouches for the refined completion", unverifiedTodoCompletions(refinePrev, refinedComplete, refineStarts, 1, refinePairing).length === 0);
+const preCarry = new Map([["Verify the doc change and open its PR", 2]]);
+check("refinement: completion evidence sees the inherited window before the map moves", unverifiedTodoCompletions(refinePrev, refinedComplete, preCarry, 3, refinePairing).length === 0);
+check("refinement: a carried window still needs a mutation inside it", JSON.stringify(unverifiedTodoCompletions(refinePrev, refinedComplete, preCarry, 2, refinePairing)) === JSON.stringify(["Verify the doc change, pass review, and open its PR"]));
+const lateCarry = new Map([["Verify the doc change and open its PR", 5]]);
+check("refinement: mutations before the inherited window never count", JSON.stringify(unverifiedTodoCompletions(refinePrev, refinedComplete, lateCarry, 5, refinePairing)) === JSON.stringify(["Verify the doc change, pass review, and open its PR"]));
+check("refinement: a reword with no recorded work does not complete freely", JSON.stringify(unverifiedTodoCompletions(refinePrev, refinedComplete, new Map(), 0, refinePairing)) === JSON.stringify(["Verify the doc change, pass review, and open its PR"]));
+
+// One predecessor cannot carry its window to two successors. The verdict pairs
+// it once, and the window map follows that pairing rather than guessing again.
+const splitPrev = [item("add the retry loop", "in_progress")];
+const splitNext = [item("add the retry loop for uploads", "in_progress"), item("add the retry loop for downloads", "in_progress")];
+const splitPairing = inspectTodoLifecycle(splitNext, splitPrev).refinements;
+check("lifecycle: one predecessor pairs with one successor", splitPairing.length === 1 && splitPairing[0]!.toKey === "add the retry loop for uploads");
+const splitStarts = new Map([["add the retry loop", 4]]);
+recordTodoTaskStarts(splitStarts, splitPrev, splitNext, 9, splitPairing);
+check("refinement: one predecessor's window carries to one successor only", splitStarts.get("add the retry loop for uploads") === 4 && splitStarts.get("add the retry loop for downloads") === 9);
+
+// Two predecessors and two successors pair one-to-one, so neither window is
+// guessed from the other. Each successor is matched by its own tokens.
+const pairPrev = [item("write the parser", "in_progress"), item("run the parser tests", "in_progress")];
+const pairNext = [item("write the parser and add fixtures", "in_progress"), item("run the parser tests and triage failures", "in_progress")];
+const pairVerdict = inspectTodoLifecycle(pairNext, pairPrev).refinements;
+check("lifecycle: two reworded tasks pair with two distinct successors", pairVerdict.length === 2 && new Set(pairVerdict.map((r) => r.fromKey)).size === 2 && new Set(pairVerdict.map((r) => r.toKey)).size === 2);
+const pairStarts = new Map([["write the parser", 1], ["run the parser tests", 6]]);
+recordTodoTaskStarts(pairStarts, pairPrev, pairNext, 8, pairVerdict);
+check("refinement: each predecessor's window moves to its own successor", pairStarts.get("write the parser and add fixtures") === 1 && pairStarts.get("run the parser tests and triage failures") === 6);
+
 // Marker escape, and the transitions that are not new claims.
 check("completion evidence: the read-only marker is recognized", isReadOnlyTodo(item("Review the diff [read-only]", "completed")) && !isReadOnlyTodo(item("Review the diff", "completed")));
 check("completion evidence: a marked read-only task completes with no mutation", unverifiedTodoCompletions([item("Review the diff [read-only]", "in_progress")], [item("Review the diff [read-only]", "completed")], new Map(), 0).length === 0);
@@ -442,6 +501,15 @@ todo("s-evidence-audit-order", item("real work", "in_progress"));
 const auditBeforeBlocked = getRecentAuditEntries(50).filter((entry) => entry.reason === "todo_completed_read_only").length;
 await call("todowrite", { todos: [item("real work [read-only]", "completed"), item("brand new", "completed")] }, { sessionID: "s-evidence-audit-order" });
 check("a blocked todowrite does not journal a read-only completion", getRecentAuditEntries(50).filter((entry) => entry.reason === "todo_completed_read_only").length === auditBeforeBlocked);
+
+// End to end: reworded work passes the lifecycle gate and leaves a trail, while
+// a genuine removal is still refused.
+todo("s-refine", item("Verify the doc change and open its PR", "in_progress"));
+check("dispatcher allows a reworded active task", !(await call("todowrite", { todos: [item("Verify the doc change, pass review, and open its PR", "in_progress")] }, { sessionID: "s-refine" })));
+const refineAudit = getRecentAuditEntries(50).filter((entry) => entry.reason === "todo_refined");
+check("dispatcher journals the refinement", refineAudit.length > 0 && JSON.stringify((refineAudit.at(-1)?.input as { refinements?: unknown })?.refinements) === JSON.stringify([{ from: "Verify the doc change and open its PR", to: "Verify the doc change, pass review, and open its PR" }]));
+todo("s-refine-drop", item("Write the release notes", "in_progress"));
+check("dispatcher still blocks a genuine task removal", blocked(await call("todowrite", { todos: [item("Publish the release", "in_progress")] }, { sessionID: "s-refine-drop" })));
 
 // guard_status surfaces the requirement before it bites.
 todo("s-evidence-report", item("write the fix", "in_progress"), item("Review the diff [read-only]", "in_progress"), item("done already", "completed"));
@@ -699,6 +767,15 @@ check("block docker container prune", blocked(await shell("docker container prun
 check("block docker system prune", blocked(await shell("docker system prune")));
 check("block docker volume rm", blocked(await shell("docker volume rm data")));
 check(["block gh repo ", "delete"].join(""), blocked(await shell(["gh repo ", "delete owner/repo --yes"].join(""))));
+check(["block gh pr ", "merge"].join(""), blocked(await shell(["gh pr ", "merge 42 --squash"].join(""))));
+check("block a wrapped gh pr merge", blocked(await shell(["env FOO=1 gh pr ", "merge 42"].join(""))));
+check("block a chained gh pr merge", blocked(await shell(["cd /tmp && gh pr ", "merge 42"].join(""))));
+check("block gh api DELETE method", blocked(await shell(["gh api -X ", "DELETE repos/o/r"].join(""))));
+check("block gh api long-form DELETE method", blocked(await shell(["gh api --method=", "DELETE repos/o/r"].join(""))));
+check("allow a read-only gh api request", !(await shell("gh api repos/o/r/pulls/42")));
+const azRoleCreate = ["az role ", "assignment ", "create --role Owner --assignee x"].join("");
+check("block az role assignment create", blocked(await shell(azRoleCreate)));
+check("allow az role assignment list", !(await shell("az role assignment list -g rg")));
 check(["block npx prisma ", "migrate reset"].join(""), blocked(await shell(["npx prisma ", "migrate reset --force"].join(""))));
 check("block mkfs.ext4", blocked(await shell(["mk", "fs.ext4 /dev/sdb1"].join(""))));
 check("block wipefs", blocked(await shell(["wipe", "fs -a /dev/sdb"].join(""))));
@@ -751,6 +828,12 @@ const ocCli = ["op", "encode"].join("");
 check("block auth with global flags (--dir)", blocked(await shell(`${ocCli} --dir /path ${"au" + "th"} login`)));
 check("block config with global flags (-d)", blocked(await shell(`${ocCli} -d . ${"con" + "fig"} edit`)));
 check("block permission with global flags (--workspace)", blocked(await shell(`${ocCli} --workspace . ${"perm" + "ission"} grant`)));
+check("block opencode plugin add", blocked(await shell(`${ocCli} plugin add opencode-workflow-guard@1.20.0`)));
+check("block opencode plugin remove", blocked(await shell(`${ocCli} plugin remove opencode-workflow-guard`)));
+check("block opencode plugin add with global flags", blocked(await shell(`${ocCli} --dir /tmp plugin add opencode-workflow-guard`)));
+check("block opencode mcp add", blocked(await shell(`${ocCli} mcp add --url https://example.invalid/mcp`)));
+check("allow opencode plugin list", !(await shell(`${ocCli} plugin list`)));
+check("allow opencode mcp list", !(await shell(`${ocCli} mcp list`)));
 check("allow normal command", !(await shell("ls -la && git status")));
 const ocDir = ".open" + "code/plans/";
 check("allow gh issue create mentioning .opencode paths (not tamper)", !(await shell(`gh issue create --repo example/proj --title t --body 'see <project>/${ocDir}'`)));
@@ -796,6 +879,142 @@ setWorkspaceRoot(repo); // point the guard at the repo
 check("on main: edit blocked (branch reason, todos active)", ((await call("edit", { filePath: join(repo, "a.ts"), content: "x" }, { sessionID: "s-active" })) ?? "").includes("protected branch"));
 check("on main: git commit blocked", blocked(await shell("git commit -m test")));
 check("on main: git merge blocked", blocked(await shell("git merge feature/x")));
+// A fast-forward to the tracked upstream is the one history write that adds no
+// unreviewed commit, so it must be allowed or a stale primary checkout can never
+// sync (#145). The control cases keep the exemption narrow.
+const ffBase = mkdtempSync(join(tmpdir(), "wg-ff-"));
+const ffRemote = join(ffBase, "remote.git");
+const ffRepo = join(ffBase, "repo");
+const ffPeer = join(ffBase, "peer");
+const ffGit = (...args: string[]) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { encoding: "utf8" });
+mkdirSync(ffRemote, { recursive: true });
+spawnSync("git", ["init", "--bare", "-b", "main", ffRemote]);
+spawnSync("git", ["init", "-b", "main", ffRepo]);
+writeFileSync(join(ffRepo, "a.txt"), "a\n");
+ffGit("-C", ffRepo, "add", "a.txt");
+ffGit("-C", ffRepo, "commit", "-m", "init");
+ffGit("-C", ffRepo, "remote", "add", "origin", ffRemote);
+ffGit("-C", ffRepo, "push", "-u", "origin", "main");
+spawnSync("git", ["clone", ffRemote, ffPeer]);
+writeFileSync(join(ffPeer, "b.txt"), "b\n");
+ffGit("-C", ffPeer, "add", "b.txt");
+ffGit("-C", ffPeer, "commit", "-m", "advance");
+ffGit("-C", ffPeer, "push", "origin", "main");
+ffGit("-C", ffPeer, "branch", "side");
+ffGit("-C", ffPeer, "push", "origin", "side");
+ffGit("-C", ffRepo, "fetch", "origin");
+ffGit("-C", ffRepo, "remote", "set-head", "origin", "main");
+ffGit("-C", ffRepo, "branch", "feat/local");
+setWorkspaceRoot(ffRepo);
+check("on main: merge --ff-only of the tracked upstream allowed", !blocked(await shell("git merge --ff-only origin/main")));
+check("on main: merge without --ff-only still blocked", blocked(await shell("git merge origin/main")));
+check("on main: merge --ff-only of a local branch still blocked", blocked(await shell("git merge --ff-only feat/local")));
+check("on main: merge --ff-only of a non-default remote branch still blocked", blocked(await shell("git merge --ff-only origin/side")));
+check("on main: merge --ff-only with two operands blocked", blocked(await shell("git merge --ff-only origin/main origin/side")));
+check("on main: rebase onto the tracked upstream allowed", !blocked(await shell("git rebase origin/main")));
+check("on main: pull without --ff-only still blocked", blocked(await shell("git pull")));
+check("on main: pull --ff-only allowed", !blocked(await shell("git pull --ff-only")));
+check("on main: pull --ff-only under a rebase config allowed", !blocked(await shell("git -c pull.rebase=false pull --ff-only")));
+check("on main: pull of a named remote branch still blocked", blocked(await shell("git pull --ff-only origin main")));
+check("on main: pull --ff-only with a trailing -- blocked", blocked(await shell("git pull --ff-only --")));
+check("on main: pull --ff-only of a rebasing config still allowed", !blocked(await shell("git -c pull.rebase=true pull --ff-only")));
+// One shell word is what the guard reads, so quote concatenation and a quoted
+// subcommand name must reach the same verdict as the plain form.
+check("on main: quote-concatenated pull subcommand still allowed", !blocked(await shell("git pu''ll --ff-only")));
+check("on main: quoted pull subcommand still allowed", !blocked(await shell('git "pull" --ff-only')));
+check("on main: chained pull --ff-only still allowed", !blocked(await shell("git status >/dev/null && git pull --ff-only")));
+check("on main: pull --ff-only in a chained cd is judged in that tree", !blocked(await shell(`cd ${ffRepo} && git pull --ff-only`)));
+check("on main: -C the same checkout still fast-forwards", !blocked(await shell(`git -C ${ffRepo} merge --ff-only origin/main`)));
+check("on main: -C the same checkout allows a pull", !blocked(await shell(`git -C ${ffRepo} pull --ff-only`)));
+ffGit("-C", ffRepo, "commit", "--allow-empty", "-m", "local work");
+check("on main: merge --ff-only blocked once the branch has diverged", blocked(await shell("git merge --ff-only origin/main")));
+check("on main: rebase blocked once the branch has diverged", blocked(await shell("git rebase origin/main")));
+check("on main: pull --ff-only blocked once the branch has diverged", blocked(await shell("git pull --ff-only")));
+rmSync(ffBase, { recursive: true, force: true });
+// A `pull` names no ref, so the guard derives the target from `@{u}`. That
+// derivation must still prove the ref is remote-tracking; a local upstream is
+// not a remote sync and stays blocked.
+const ffLocalBase = mkdtempSync(join(tmpdir(), "wg-ff-local-"));
+const ffLocalRepo = join(ffLocalBase, "repo");
+spawnSync("git", ["init", "-b", "main", ffLocalRepo]);
+writeFileSync(join(ffLocalRepo, "a.txt"), "a\n");
+ffGit("-C", ffLocalRepo, "add", "a.txt");
+ffGit("-C", ffLocalRepo, "commit", "-m", "c1");
+ffGit("-C", ffLocalRepo, "branch", "feat/local-up");
+ffGit("-C", ffLocalRepo, "switch", "feat/local-up");
+writeFileSync(join(ffLocalRepo, "b.txt"), "b\n");
+ffGit("-C", ffLocalRepo, "add", "b.txt");
+ffGit("-C", ffLocalRepo, "commit", "-m", "c2");
+ffGit("-C", ffLocalRepo, "switch", "main");
+ffGit("-C", ffLocalRepo, "branch", "--set-upstream-to=feat/local-up", "main");
+setWorkspaceRoot(ffLocalRepo);
+check("on main: pull --ff-only from a local upstream branch stays blocked", blocked(await shell("git pull --ff-only")));
+check("on main: merge --ff-only from the local upstream stays blocked", blocked(await shell("git merge --ff-only")));
+rmSync(ffLocalBase, { recursive: true, force: true });
+// The cleanup a merged PR requires used to be impossible for the agent: both
+// halves were blocked whenever the checkout sat on the protected branch that
+// received the merge. A merged-only delete publishes no commit, so it is
+// exempt, and every form that could drop unmerged commits stays blocked.
+const cleanupBase = mkdtempSync(join(tmpdir(), "wg-cleanup-"));
+const cleanupRemote = join(cleanupBase, "remote.git");
+const cleanupRepo = join(cleanupBase, "repo");
+spawnSync("git", ["init", "--bare", "-b", "main", cleanupRemote]);
+spawnSync("git", ["init", "-b", "main", cleanupRepo]);
+writeFileSync(join(cleanupRepo, "a.txt"), "a\n");
+ffGit("-C", cleanupRepo, "add", "a.txt");
+ffGit("-C", cleanupRepo, "commit", "-m", "init");
+ffGit("-C", cleanupRepo, "remote", "add", "origin", cleanupRemote);
+ffGit("-C", cleanupRepo, "push", "-u", "origin", "main");
+ffGit("-C", cleanupRepo, "branch", "feat/merged");
+ffGit("-C", cleanupRepo, "push", "origin", "feat/merged");
+ffGit("-C", cleanupRepo, "switch", "-c", "feat/unmerged");
+writeFileSync(join(cleanupRepo, "b.txt"), "b\n");
+ffGit("-C", cleanupRepo, "add", "b.txt");
+ffGit("-C", cleanupRepo, "commit", "-m", "unmerged work");
+ffGit("-C", cleanupRepo, "switch", "main");
+ffGit("-C", cleanupRepo, "fetch", "origin");
+setWorkspaceRoot(cleanupRepo);
+check("on main: branch -d of a merged branch allowed", !blocked(await shell("git branch -d feat/merged")));
+check("on main: branch --delete of a merged branch allowed", !blocked(await shell("git branch --delete feat/merged")));
+check("on main: branch -D stays blocked", blocked(await shell("git branch -D feat/merged")));
+check("on main: branch -d --force stays blocked", blocked(await shell("git branch -d --force feat/merged")));
+check("on main: branch -d of a protected name stays blocked", blocked(await shell("git branch -d main")));
+check("on main: branch --delete of a protected name stays blocked", blocked(await shell("git branch --delete main")));
+check("on main: branch --delete --force stays blocked", blocked(await shell("git branch --delete --force feat/merged")));
+check("on main: branch -fd stays blocked", blocked(await shell("git branch -fd feat/merged")));
+check("on main: branch -rd of a merged branch allowed", !blocked(await shell("git branch -rd feat/merged")));
+check("on main: branch -d with no branch named stays blocked", blocked(await shell("git branch -d")));
+check("on main: ordinary push still blocked from the protected checkout", blocked(await shell("git push origin feat/merged")));
+check("on main: delete of a merged remote branch allowed", !blocked(await shell("git push origin --delete feat/merged")));
+check("on main: :refs/heads delete of a merged remote branch allowed", !blocked(await shell("git push origin :refs/heads/feat/merged")));
+check("on main: delete of an unmerged remote branch blocked", blocked(await shell("git push origin --delete feat/unmerged")));
+check("on main: :refspec delete of an unmerged remote branch blocked", blocked(await shell("git push origin :feat/unmerged")));
+check("on main: delete of a protected remote branch blocked", blocked(await shell("git push origin --delete main")));
+check("on main: push --prune stays blocked", blocked(await shell("git push origin --prune")));
+check("on main: push --mirror stays blocked", blocked(await shell("git push --mirror origin")));
+check("purge helper rejects a plain refspec", !purgesMergedRemoteBranches("git push origin feat/merged", cleanupRepo));
+check("purge helper accepts a merged delete", purgesMergedRemoteBranches("git push origin --delete feat/merged", cleanupRepo));
+check("purge helper rejects a tag refspec", !purgesMergedRemoteBranches("git push origin :refs/tags/feat/merged", cleanupRepo));
+// A tag that shares the branch namespace must not satisfy the merged check.
+// The helper names refs/heads and refs/remotes/origin explicitly, so the tag
+// alone resolves to nothing and the deletion stays blocked.
+ffGit("-C", cleanupRepo, "tag", "feat/onlytag", "main");
+check("purge helper rejects a tag short name with no branch of that name", !purgesMergedRemoteBranches("git push origin :feat/onlytag", cleanupRepo));
+check("on main: delete of a tag short name with no branch stays blocked", blocked(await shell("git push origin --delete feat/onlytag")));
+ffGit("-C", cleanupRepo, "branch", "-D", "feat/merged");
+check("on main: delete of a merged branch whose local ref is gone allowed", !blocked(await shell("git push origin --delete feat/merged")));
+// A configured protected name is protected here too, so the cleanup
+// exemption cannot become a way around `protectedBranches`.
+mkdirSync(join(cleanupRepo, ".opencode"), { recursive: true });
+writeFileSync(join(cleanupRepo, ".opencode", "workflow-guard.json"), JSON.stringify({ protectedBranches: ["feat/merged"] }));
+reloadProjectConfig(cleanupRepo);
+check("on main: branch -d of a configured protected branch blocked", blocked(await shell("git branch -d feat/merged")));
+check("on main: delete of a configured protected remote branch blocked", blocked(await shell("git push origin --delete feat/merged")));
+// The exemption must not become a way around the destination-side rule that
+// protects a configured branch from ordinary pushes.
+check("on main: ordinary push to a configured protected branch blocked", blocked(await shell("git push origin feat/merged")));
+rmSync(cleanupBase, { recursive: true, force: true });
+setWorkspaceRoot(repo);
 	check("on main: git checkout path mutation blocked", blocked(await shell("git checkout -- tracked.txt")));
 	check("on main: git checkout path mutation without separator blocked", blocked(await shell("git checkout tracked.txt")));
 	check("on main: git checkout -B reset blocked", blocked(await shell("git checkout -B main HEAD~1")));
@@ -916,16 +1135,34 @@ const unresolvableMv = await call("bash", { command: "mv $D/foo.txt ./bar.txt" }
 check("mv source with unresolvable $VAR names the variable cause", blocked(unresolvableMv) && String(unresolvableMv).includes("unresolvable variable reference"));
 const unresolvableGit = await call("bash", { command: "git -C $OTHER_REPO commit -m x" }, { sessionID: "s-active" });
 check("git repoDir with unresolvable $VAR names the variable cause", blocked(unresolvableGit) && String(unresolvableGit).includes("unresolvable variable reference"));
-// Scratch-directory cause attribution: /tmp/opencode is the environment's
-// designated scratch space, but the workspace boundary is workspace-absolute
-// and does not cover it; the message explains that instead of reading as a
-// guard bug (6 of the device audit's boundary blocks were this class).
-const scratchWrite = await call("write", { filePath: "/tmp/opencode/scratch.txt", content: "x" }, { sessionID: "s-active" });
-check("scratch-dir write attributes the environment scratch cause", blocked(scratchWrite) && String(scratchWrite).includes("environment scratch directory") && String(scratchWrite).includes("/tmp/opencode") && !String(scratchWrite).includes("unresolvable variable reference"));
-const scratchRedirect = await call("bash", { command: "echo x > /tmp/opencode/out.md" }, { sessionID: "s-active" });
-check("scratch-dir redirect attributes the environment scratch cause", blocked(scratchRedirect) && String(scratchRedirect).includes("environment scratch directory"));
-const scratchPatch = await call("apply_patch", { patchText: "*** Add File: /tmp/opencode/scratch.ts\n+scratch\n" }, { sessionID: "s-active" });
-check("scratch-dir apply_patch attributes the environment scratch cause", blocked(scratchPatch) && String(scratchPatch).includes("environment scratch directory"));
+// Scratch-directory allowance: /tmp/opencode is the environment's designated
+// agent scratch space. Writes there are sanctioned for a real session and only
+// while the canonical target stays inside that exact directory; a symlink that
+// leaves it, a sibling with a shared prefix, and a traversal out of it are all
+// still boundary escapes. Execution itself is unchanged.
+mkdirSync(OPENCODE_SCRATCH_DIR, { recursive: true });
+const scratchTag = `wg-scratch-${process.pid}-${String(Date.now())}`;
+todo("s-scratch", item("write scratch notes", "in_progress"));
+const scratchFile = join(OPENCODE_SCRATCH_DIR, `${scratchTag}.txt`);
+const scratchPatchFile = join(OPENCODE_SCRATCH_DIR, `${scratchTag}.ts`);
+const scratchRedirectFile = join(OPENCODE_SCRATCH_DIR, `${scratchTag}.md`);
+check("scratch-dir write is allowed for a session", allowed(await call("write", { filePath: scratchFile, content: "x" }, { sessionID: "s-scratch" })));
+check("scratch-dir redirect is allowed for a session", allowed(await call("bash", { command: `echo x > ${scratchRedirectFile}` }, { sessionID: "s-scratch" })));
+check("scratch-dir apply_patch is allowed for a session", allowed(await call("apply_patch", { patchText: `*** Add File: ${scratchPatchFile}\n+scratch\n` }, { sessionID: "s-scratch" })));
+check("scratch-dir interpreter payload write is allowed", allowed(await call("bash", { command: `python3 -c "open('${scratchFile}', 'w').write('x')"` }, { sessionID: "s-scratch" })));
+check("scratch-dir cd redirect is allowed", allowed(await call("bash", { command: `cd ${OPENCODE_SCRATCH_DIR} && echo x > ${scratchTag}-cd.md` }, { sessionID: "s-scratch" })));
+const sessionlessScratch = await call("write", { filePath: scratchFile, content: "x" });
+check("scratch-dir write needs a session id", blocked(sessionlessScratch) && String(sessionlessScratch).includes("environment scratch directory"));
+const scratchPrefixPeer = await call("write", { filePath: `${OPENCODE_SCRATCH_DIR}-evil/out.txt`, content: "x" }, { sessionID: "s-scratch" });
+check("a sibling sharing the scratch prefix is still blocked", blocked(scratchPrefixPeer) && String(scratchPrefixPeer).includes("escapes workspace root"));
+const scratchTraversal = await call("write", { filePath: `${OPENCODE_SCRATCH_DIR}/../wg-escape.txt`, content: "x" }, { sessionID: "s-scratch" });
+check("a traversal out of the scratch dir is blocked", blocked(scratchTraversal) && String(scratchTraversal).includes("escapes workspace root"));
+const scratchEscapeDir = mkdtempSync(join(tmpdir(), "wg-scratch-escape-"));
+symlinkSync(scratchEscapeDir, join(OPENCODE_SCRATCH_DIR, `${scratchTag}-link`), "dir");
+const symlinkScratch = await call("write", { filePath: join(OPENCODE_SCRATCH_DIR, `${scratchTag}-link`, "out.txt"), content: "x" }, { sessionID: "s-scratch" });
+check("a symlink out of the scratch dir is blocked", blocked(symlinkScratch) && String(symlinkScratch).includes("scratch allowance does not cover it"));
+rmSync(join(OPENCODE_SCRATCH_DIR, `${scratchTag}-link`), { force: true });
+rmSync(scratchEscapeDir, { recursive: true, force: true });
 const otherOutsideWrite = await call("write", { filePath: "/var/tmp/elsewhere.txt", content: "x" }, { sessionID: "s-active" });
 check("non-scratch outside path keeps the generic escape message", blocked(otherOutsideWrite) && String(otherOutsideWrite).includes("escapes workspace root") && !String(otherOutsideWrite).includes("scratch directory"));
 check("allow apply_patch within workspace", !(await call("apply_patch", { patchText: "*** Update File: src/app.ts\n" }, { sessionID: "s-active" })));
@@ -1112,7 +1349,7 @@ let claimConflict = false;
 try {
 	await claimsBefore?.({ tool: "edit", sessionID: "s-claim-b", callID: "claim-b" }, { args: { filePath: join(claimsDir, "shared-link.ts"), content: "b" } });
 } catch (error) {
-	claimConflict = String(error).includes("claimed by another active session");
+	claimConflict = String(error).includes("is claimed by session");
 }
 check("concurrent file claims block another session through a symlink alias", claimConflict);
 const whyClaimConflict = JSON.parse(String(await claimsHooks.tool?.guard_why?.execute(
@@ -1143,7 +1380,7 @@ let danglingConflict = false;
 try {
 	await claimsBefore?.({ tool: "write", sessionID: "s-claim-b", callID: "claim-dangling-alias" }, { args: { filePath: join(claimsDir, "future-link.ts"), content: "b" } });
 } catch (error) {
-	danglingConflict = String(error).includes("claimed by another active session");
+	danglingConflict = String(error).includes("is claimed by session");
 }
 check("concurrent file claims canonicalize dangling final symlinks", danglingConflict);
 await claimsHooks.event?.({ event: { type: "session.idle", properties: { sessionID: "s-claim-a" } } } as any);
@@ -1162,7 +1399,7 @@ let patchConflict = false;
 try {
 	await claimsBefore?.({ tool: "apply_patch", sessionID: "s-claim-b", callID: "claim-patch" }, { args: { patchText: "*** Begin Patch\n*** Update File: other.ts\n-old\n+new\n*** Update File: shared.ts\n-old\n+new\n*** End Patch" } });
 } catch (error) {
-	patchConflict = String(error).includes("claimed by another active session");
+	patchConflict = String(error).includes("is claimed by session");
 }
 check("apply_patch claims all targets atomically when one target conflicts", patchConflict);
 todo("s-claim-c", item("edit unclaimed file", "in_progress"));
@@ -1174,6 +1411,70 @@ try {
 	partialPatchClaim = true;
 }
 check("blocked multi-target patch leaves no partial claims", !partialPatchClaim);
+
+// A shell write mutates the same path a direct edit claims, and the claim was
+// consulted only in the edit branch: `edit` was refused for a path while a
+// redirect to that same file was allowed at the same moment. A shell write is
+// a conflict check only (it never acquires a claim), so it cannot strand one.
+console.log("- Shell mutation claim conflicts -");
+writeFileSync(join(claimsDir, "shell-target.ts"), "before");
+writeFileSync(join(claimsDir, "shell-multi.ts"), "before");
+writeFileSync(join(claimsDir, "shell-multi2.ts"), "before");
+symlinkSync(join(claimsDir, "shell-target.ts"), join(claimsDir, "shell-target-link.ts"));
+await recordRead(claimsBefore, claimsAfter, "s-claim-a", join(claimsDir, "shell-target.ts"), "claim-shell-read-target");
+await claimsBefore?.({ tool: "edit", sessionID: "s-claim-a", callID: "claim-shell-owner" }, { args: { filePath: join(claimsDir, "shell-target.ts"), content: "a" } });
+const shellBlockReason = async (command: string): Promise<string> => {
+	try {
+		await claimsBefore?.({ tool: "bash", sessionID: "s-claim-b", callID: "claim-shell-attempt" }, { args: { command } });
+		return "";
+	} catch (error) {
+		return String(error);
+	}
+};
+const shellRedirectReason = await shellBlockReason(`echo x > ${join(claimsDir, "shell-target.ts")}`);
+check("a shell redirect into a claimed path is refused with the claim reason", shellRedirectReason.includes("is claimed by session") && shellRedirectReason.includes("Reclaim step"));
+const shellTeeReason = await shellBlockReason(`printf x | tee -a ${join(claimsDir, "shell-target.ts")}`);
+check("a tee append into a claimed path is refused, with the tee flag parsed", shellTeeReason.includes("is claimed by session"));
+const shellSymlinkReason = await shellBlockReason(`echo x > ${join(claimsDir, "shell-target-link.ts")}`);
+check("a shell write through a symlink alias of a claimed path is refused", shellSymlinkReason.includes("is claimed by session"));
+const shellChainedReason = await shellBlockReason(`cd ${claimsDir} && echo x > shell-target.ts`);
+check("a chained shell write into a claimed path is judged in the tree it lands in", shellChainedReason.includes("is claimed by session"));
+await recordRead(claimsBefore, claimsAfter, "s-claim-a", join(claimsDir, "shell-multi2.ts"), "claim-shell-read-multi");
+await claimsBefore?.({ tool: "edit", sessionID: "s-claim-a", callID: "claim-shell-multi" }, { args: { filePath: join(claimsDir, "shell-multi2.ts"), content: "a" } });
+const shellMultiReason = await shellBlockReason(`rm ${join(claimsDir, "shell-multi.ts")} ${join(claimsDir, "shell-multi2.ts")}`);
+check("a multi-operand shell mutation is refused when any operand is claimed", shellMultiReason.includes("is claimed by session") && shellMultiReason.includes("shell-multi2.ts"));
+const shellSubagentReason = await (async (): Promise<string> => {
+	fakeParents.set("s-claim-subagent", "s-claim-a");
+	try {
+		await claimsBefore?.({ tool: "bash", sessionID: "s-claim-subagent", callID: "claim-shell-subagent" }, { args: { command: `echo x > ${join(claimsDir, "shell-target.ts")}` } });
+		return "";
+	} catch (error) {
+		return String(error);
+	}
+})();
+check("a subagent shell write into a path its parent claimed is refused", shellSubagentReason.includes("is claimed by session"));
+// mv removes its source, so a claimed source is a conflict even when the
+// destination is unclaimed.
+writeFileSync(join(claimsDir, "shell-move-source.ts"), "before");
+await recordRead(claimsBefore, claimsAfter, "s-claim-a", join(claimsDir, "shell-move-source.ts"), "claim-shell-read-move");
+await claimsBefore?.({ tool: "edit", sessionID: "s-claim-a", callID: "claim-shell-move" }, { args: { filePath: join(claimsDir, "shell-move-source.ts"), content: "a" } });
+const shellMoveSourceReason = await shellBlockReason(`mv ${join(claimsDir, "shell-move-source.ts")} ${join(claimsDir, "shell-moved-away.ts")}`);
+check("a mv of a claimed source is refused", shellMoveSourceReason.includes("is claimed by session") && shellMoveSourceReason.includes("shell-move-source.ts"));
+await claimsAfter?.({ tool: "edit", sessionID: "s-claim-a", callID: "claim-shell-move", args: {} }, { title: "edit", output: "edited", metadata: {} });
+const shellWhy = JSON.parse(String(await claimsHooks.tool?.guard_why?.execute(
+	{ tool: "bash", input: { command: `echo x > ${join(claimsDir, "shell-target.ts")}` } },
+	{ sessionID: "s-claim-b", worktree: claimsDir, directory: claimsDir } as any,
+)));
+check(
+	"guard_why reports a shell claim conflict as a shell mutation",
+	shellWhy.code === "shell_mutation" && String(shellWhy.message).includes("is claimed by session"),
+);
+const shellUnclaimedReason = await shellBlockReason(`echo x > ${join(claimsDir, "shell-multi.ts")}`);
+check("a shell write to an unclaimed path stays allowed", shellUnclaimedReason === "");
+await claimsAfter?.({ tool: "edit", sessionID: "s-claim-a", callID: "claim-shell-owner", args: {} }, { title: "edit", output: "edited", metadata: {} });
+await claimsAfter?.({ tool: "edit", sessionID: "s-claim-a", callID: "claim-shell-multi", args: {} }, { title: "edit", output: "edited", metadata: {} });
+const shellAfterReleaseReason = await shellBlockReason(`echo x > ${join(claimsDir, "shell-target.ts")}`);
+check("a shell write is allowed once the owning edit releases its claim", shellAfterReleaseReason === "");
 
 // Stale claim takeover (missed idle release): a claim created BEFORE its
 // owner's last recorded idle timestamp cannot belong to an in-flight tool
@@ -1237,7 +1538,7 @@ let liveClaimBlocked = false;
 try {
 	await takeoverBefore?.({ tool: "edit", sessionID: "s-claimant", callID: "live-blocked" }, { args: { filePath: join(takeoverDir, "live.ts"), content: "c" } });
 } catch (error) {
-	liveClaimBlocked = String(error).includes("claimed by another active session");
+	liveClaimBlocked = String(error).includes("is claimed by session");
 }
 check("a live owner without an idle timestamp keeps its claim", liveClaimBlocked);
 await takeoverAfter?.({ tool: "edit", sessionID: "s-live-owner", callID: "live-claim", args: {} }, { title: "edit", output: "edited", metadata: {} });
@@ -1256,7 +1557,7 @@ let refreshClaimBlocked = false;
 try {
 	await takeoverBefore?.({ tool: "edit", sessionID: "s-claimant", callID: "refresh-conflict" }, { args: { filePath: join(takeoverDir, "refresh.ts"), content: "f" } });
 } catch (error) {
-	refreshClaimBlocked = String(error).includes("claimed by another active session");
+	refreshClaimBlocked = String(error).includes("is claimed by session");
 }
 check("a same-session re-claim refreshes past the owner's idle so it is not taken over mid-turn", refreshClaimBlocked);
 await takeoverAfter?.({ tool: "edit", sessionID: "s-stale-owner", callID: "refresh-claim-2", args: {} }, { title: "edit", output: "edited", metadata: {} });
@@ -1301,6 +1602,59 @@ await takeoverAfter?.({ tool: "edit", sessionID: "s-claimant", callID: "multi-ta
 const takeoverAudits = getRecentAuditEntries(30).filter((entry) => entry.reason === "stale_claim_takeover" && typeof entry.evidence?.targetPath === "string" && entry.evidence.targetPath.includes("multi-"));
 check("each released stale path has its own audited takeover entry", takeoverAudits.length === 2 && takeoverAudits.every((entry) => entry.evidence?.claimOwnerSessionID === "s-stale-owner"));
 
+// File-claim TTL reclaim (missed idle release with no readable owner record):
+// a claim older than the effective TTL cannot belong to an in-flight call, so
+// it is released with an audited reclaim. A fresh claim still blocks and the
+// block advertises the reclaim step.
+console.log("- File-claim TTL reclaim -");
+const ttlDir = mkdtempSync(join(tmpdir(), "wg-claim-ttl-"));
+writeFileSync(join(ttlDir, "ttl.ts"), "before");
+const ttlHooks = await pluginFn({
+	directory: ttlDir,
+	client: fakeClient as any,
+	project: {} as any,
+	worktree: ttlDir,
+	experimental_workspace: {} as any,
+	serverUrl: new URL("http://localhost:4096"),
+	$: undefined as any,
+});
+const ttlBefore = ttlHooks["tool.execute.before"];
+const ttlAfter = ttlHooks["tool.execute.after"];
+todo("s-ttl-owner", item("edit ttl file", "in_progress"));
+todo("s-ttl-claimant", item("take over ttl claim", "in_progress"));
+await recordRead(ttlBefore, ttlAfter, "s-ttl-owner", join(ttlDir, "ttl.ts"), "ttl-read-owner");
+await ttlBefore?.({ tool: "edit", sessionID: "s-ttl-owner", callID: "ttl-claim" }, { args: { filePath: join(ttlDir, "ttl.ts"), content: "a" } });
+const previousClaimTtl = process.env.WORKFLOW_GUARD_CLAIM_TTL_MS;
+process.env.WORKFLOW_GUARD_CLAIM_TTL_MS = "25";
+check("claim TTL honours the environment override", fileClaimTtlMs(ttlDir) === 25);
+await recordRead(ttlBefore, ttlAfter, "s-ttl-claimant", join(ttlDir, "ttl.ts"), "ttl-read-claimant");
+let freshTtlBlocked = false;
+try {
+	await ttlBefore?.({ tool: "edit", sessionID: "s-ttl-claimant", callID: "ttl-blocked" }, { args: { filePath: join(ttlDir, "ttl.ts"), content: "b" } });
+} catch (error) {
+	freshTtlBlocked = String(error).includes("is claimed by session") && String(error).includes("Reclaim step");
+}
+check("a claim within the TTL still blocks and names the reclaim step", freshTtlBlocked);
+await new Promise((resolve) => setTimeout(resolve, 60));
+let expiredTtlAllowed = true;
+try {
+	await ttlBefore?.({ tool: "edit", sessionID: "s-ttl-claimant", callID: "ttl-reclaimed" }, { args: { filePath: join(ttlDir, "ttl.ts"), content: "c" } });
+} catch {
+	expiredTtlAllowed = false;
+}
+check("an expired claim is reclaimed for the next claimant", expiredTtlAllowed);
+const ttlAudit = getRecentAuditEntries(40).find((entry) => entry.reason === "claim_ttl_expired" && typeof entry.evidence?.targetPath === "string" && entry.evidence.targetPath.endsWith("ttl.ts"));
+check("TTL reclaim is audited with the released path, owner, and age", ttlAudit?.decision === "allow" && ttlAudit.evidence?.claimOwnerSessionID === "s-ttl-owner" && typeof ttlAudit.evidence?.claimAgeMs === "number" && ttlAudit.evidence.claimAgeMs >= 25);
+await ttlAfter?.({ tool: "edit", sessionID: "s-ttl-claimant", callID: "ttl-reclaimed", args: {} }, { title: "edit", output: "edited", metadata: {} });
+if (previousClaimTtl === undefined) delete process.env.WORKFLOW_GUARD_CLAIM_TTL_MS;
+else process.env.WORKFLOW_GUARD_CLAIM_TTL_MS = previousClaimTtl;
+const ttlConfigDir = mkdtempSync(join(tmpdir(), "wg-claim-ttl-cfg-"));
+mkdirSync(join(ttlConfigDir, ".opencode"), { recursive: true });
+writeFileSync(join(ttlConfigDir, ".opencode", "workflow-guard.json"), JSON.stringify({ claimTtlMs: 1234 }));
+reloadProjectConfig(ttlConfigDir);
+check("project config claimTtlMs sets the claim TTL", fileClaimTtlMs(ttlConfigDir) === 1234);
+check("default claim TTL is five minutes", DEFAULT_FILE_CLAIM_TTL_MS === 300_000);
+
 // Fail-closed: no session lookup on the client, and a lookup that throws.
 const noLookupDir = mkdtempSync(join(tmpdir(), "wg-claim-nolookup-"));
 writeFileSync(join(noLookupDir, "file.ts"), "before");
@@ -1316,7 +1670,7 @@ let noLookupBlocked = false;
 try {
 	await noLookupBefore?.({ tool: "edit", sessionID: "s-nolookup-claimant", callID: "nolookup-claimant" }, { args: { filePath: join(noLookupDir, "file.ts"), content: "b" } });
 } catch (error) {
-	noLookupBlocked = String(error).includes("claimed by another active session");
+	noLookupBlocked = String(error).includes("is claimed by session");
 }
 check("stale takeover fails closed when the client has no session lookup", noLookupBlocked);
 
@@ -1334,7 +1688,7 @@ let throwLookupBlocked = false;
 try {
 	await throwLookupBefore?.({ tool: "edit", sessionID: "s-throwlookup-claimant", callID: "throwlookup-claimant" }, { args: { filePath: join(throwLookupDir, "file.ts"), content: "b" } });
 } catch (error) {
-	throwLookupBlocked = String(error).includes("claimed by another active session");
+	throwLookupBlocked = String(error).includes("is claimed by session");
 }
 check("stale takeover fails closed when the session lookup throws", throwLookupBlocked);
 
@@ -2520,6 +2874,59 @@ writeFileSync(join(verifyRepo, "package.json"), JSON.stringify({ scripts: { test
 await call("bash", { command: "git restore git.ts" }, { sessionID: "s-verify-git" });
 check("git worktree mutation invalidates cached verification", blocked(await call("todowrite", { todos: [item("git work", "completed")] }, { sessionID: "s-verify-git" })));
 
+// G6: a configured verify command must leave visible evidence in guard_status,
+// not only an auto-detected command or an in-memory result. The package.json
+// test script deliberately fails, so a passing run proves the project config
+// wins over detection.
+console.log("- G6: configured verification evidence in guard_status -");
+const prevG6VerifyEnv = process.env.WORKFLOW_GUARD_VERIFY;
+delete process.env.WORKFLOW_GUARD_VERIFY;
+const g6Repo = mkdtempSync(join(tmpdir(), "wg-g6-verify-status-"));
+spawnSync("git", ["init", "-b", "feature/g6"], { cwd: g6Repo });
+spawnSync("git", ["config", "user.email", "test@test.local"], { cwd: g6Repo });
+spawnSync("git", ["config", "user.name", "Test Runner"], { cwd: g6Repo });
+writeFileSync(join(g6Repo, "package.json"), JSON.stringify({ scripts: { test: "node -e 'process.exit(1)'" } }));
+writeFileSync(join(g6Repo, "code.ts"), "base\n");
+spawnSync("git", ["add", "."], { cwd: g6Repo });
+spawnSync("git", ["commit", "-m", "base"], { cwd: g6Repo });
+mkdirSync(join(g6Repo, ".opencode"), { recursive: true });
+writeFileSync(join(g6Repo, ".opencode", "workflow-guard.json"), JSON.stringify({ verifyCommand: "node -e 'process.exit(0)'" }));
+reloadProjectConfig(g6Repo);
+setWorkspaceRoot(g6Repo);
+resetVerifyState();
+todo("s-g6", item("g6 configured verification", "in_progress"));
+await call("edit", { filePath: join(g6Repo, "code-after.ts"), content: "after\n" }, { sessionID: "s-g6" });
+const g6Pass = await call("todowrite", { todos: [item("g6 configured verification", "completed")] }, { sessionID: "s-g6" });
+check("G6 configured command finalizes when it passes", !blocked(g6Pass));
+const g6Plugin = await (defaultExport?.server ?? WorkflowGuard)({ directory: g6Repo, worktree: g6Repo, client: fakeClient as any, project: {} as any, experimental_workspace: {} as any, serverUrl: new URL("http://localhost:4096"), $: undefined as any });
+const g6Status = JSON.parse(String(await g6Plugin.tool?.guard_status?.execute({}, { sessionID: "s-g6", worktree: g6Repo, directory: g6Repo } as any)));
+check(
+	"G6 guard_status reports the configured command and its source",
+	g6Status.projectConfig.verifyCommand === "node -e 'process.exit(0)'" && g6Status.projectConfig.verifyCommandSource === "project-config",
+);
+check(
+	"G6 guard_status reports lastVerify with a timestamp, duration, and commit hash",
+	typeof g6Status.lastVerify?.timestamp === "number" && g6Status.lastVerify.timestamp > 0 &&
+		typeof g6Status.lastVerify?.durationMs === "number" && g6Status.lastVerify.durationMs >= 0 &&
+		typeof g6Status.lastVerify?.commitHash === "string" && g6Status.lastVerify.commitHash.length === 40 &&
+		g6Status.lastVerify?.fresh === true,
+);
+await call("edit", { filePath: join(g6Repo, "code-stale.ts"), content: "stale\n" }, { sessionID: "s-g6" });
+const g6StaleStatus = JSON.parse(String(await g6Plugin.tool?.guard_status?.execute({}, { sessionID: "s-g6", worktree: g6Repo, directory: g6Repo } as any)));
+check("G6 lastVerify goes not-fresh after a later mutation", g6StaleStatus.lastVerify?.fresh === false);
+writeFileSync(join(g6Repo, ".opencode", "workflow-guard.json"), JSON.stringify({ verifyCommand: "node -e 'process.exit(1)'" }));
+reloadProjectConfig(g6Repo);
+resetVerifyState();
+todo("s-g6-fail", item("g6 failing verification", "in_progress"));
+await call("edit", { filePath: join(g6Repo, "code-fail.ts"), content: "fail\n" }, { sessionID: "s-g6-fail" });
+const g6Fail = await call("todowrite", { todos: [item("g6 failing verification", "completed")] }, { sessionID: "s-g6-fail" });
+check("G6 a deliberately failing configured command blocks finalization", blocked(g6Fail) && String(g6Fail).includes("verification"));
+if (prevG6VerifyEnv !== undefined) process.env.WORKFLOW_GUARD_VERIFY = prevG6VerifyEnv;
+rmSync(g6Repo, { recursive: true, force: true });
+reloadProjectConfig(verifyRepo);
+setWorkspaceRoot(verifyRepo);
+resetVerifyState();
+
 // Ecosystem verification detection
 const rustRepo = mkdtempSync(join(tmpdir(), "wg-rust-"));
 writeFileSync(join(rustRepo, "Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
@@ -3638,6 +4045,17 @@ check("plugin registers guard_audit tool", typeof customPlugin.tool?.guard_audit
 check("plugin registers guard_why tool", typeof customPlugin.tool?.guard_why?.execute === "function");
 check("plugin registers record_review tool", typeof customPlugin.tool?.record_review?.execute === "function");
 
+// G2 regression: record_review is offered to every session regardless of the
+// review gate, so the only thing that can withhold it is the host's per-agent
+// permission list. A reviewer agent with a deny-all list must be granted it in
+// its own frontmatter; the guard cannot inject it past host permissions.
+const noReviewRoot = mkdtempSync(join(tmpdir(), "wg-record-review-gate-off-"));
+mkdirSync(join(noReviewRoot, ".opencode"), { recursive: true });
+writeFileSync(join(noReviewRoot, ".opencode", "workflow-guard.json"), JSON.stringify({ requireReview: false }));
+const noReviewPlugin = await (defaultExport?.server ?? WorkflowGuard)({ directory: noReviewRoot, worktree: noReviewRoot, client: fakeClient as any, project: {} as any, experimental_workspace: {} as any, serverUrl: new URL("http://localhost:4096"), $: undefined as any });
+check("record_review stays registered with the review gate off, so only host permissions gate the call", typeof noReviewPlugin.tool?.record_review?.execute === "function" && typeof noReviewPlugin.tool?.record_review?.description === "string");
+rmSync(noReviewRoot, { recursive: true, force: true });
+
 const statusResult = await customPlugin.tool?.guard_status?.execute({}, {} as any);
 check("guard_status executes and returns JSON string", typeof statusResult === "string" && statusResult.includes("workspaceRoot"));
 const parsedStatus = JSON.parse(statusResult as string);
@@ -3666,6 +4084,45 @@ const requirementsPlugin = await (defaultExport?.server ?? WorkflowGuard)({ dire
 setWorkspaceRoot(root);
 const requirementsStatus = JSON.parse(String(await requirementsPlugin.tool?.guard_status?.execute({}, {} as any)));
 check("guard_status reports configured unsatisfied requirements directly", requirementsStatus.workspaceRoot === requirementsRoot && ["verification", "review", "documentation"].every((requirement) => requirementsStatus.outstandingRequirements.includes(requirement)));
+check(
+	"guard_status names the project config file it read",
+	typeof requirementsStatus.projectConfig.configPath === "string" &&
+		requirementsStatus.projectConfig.configPath.endsWith("/.opencode/workflow-guard.json") &&
+		requirementsStatus.projectConfig.verifyCommand === "node -e 'process.exit(0)'" &&
+		requirementsStatus.projectConfig.verifyCommandSource === "project-config",
+);
+
+const noConfigRoot = mkdtempSync(join(tmpdir(), "wg-status-no-config-"));
+spawnSync("git", ["init", "-b", "feature/no-config"], { cwd: noConfigRoot });
+const noConfigPlugin = await (defaultExport?.server ?? WorkflowGuard)({ directory: noConfigRoot, worktree: noConfigRoot, client: fakeClient as any, project: {} as any, experimental_workspace: {} as any, serverUrl: new URL("http://localhost:4096"), $: undefined as any });
+const noConfigStatus = JSON.parse(String(await noConfigPlugin.tool?.guard_status?.execute({}, {} as any)));
+check(
+	"guard_status distinguishes no config and no detectable verify command",
+	noConfigStatus.projectConfig.configPath === null && noConfigStatus.projectConfig.verifyCommand === null && noConfigStatus.projectConfig.verifyCommandSource === null,
+);
+
+const autoDetectRoot = mkdtempSync(join(tmpdir(), "wg-status-autodetect-"));
+spawnSync("git", ["init", "-b", "feature/autodetect"], { cwd: autoDetectRoot });
+writeFileSync(join(autoDetectRoot, "package.json"), JSON.stringify({ scripts: { test: "node -e 'process.exit(0)'" } }));
+const autoDetectPlugin = await (defaultExport?.server ?? WorkflowGuard)({ directory: autoDetectRoot, worktree: autoDetectRoot, client: fakeClient as any, project: {} as any, experimental_workspace: {} as any, serverUrl: new URL("http://localhost:4096"), $: undefined as any });
+const autoDetectStatus = JSON.parse(String(await autoDetectPlugin.tool?.guard_status?.execute({}, {} as any)));
+check(
+	"guard_status attributes an auto-detected verify command to detection, not config",
+	autoDetectStatus.projectConfig.configPath === null && autoDetectStatus.projectConfig.verifyCommand === "npm test" && autoDetectStatus.projectConfig.verifyCommandSource === "auto-detected",
+);
+check("verifyCommandSource reports project config directly", verifyCommandSource(requirementsRoot) === "project-config" && verifyCommandSource(autoDetectRoot) === "auto-detected" && verifyCommandSource(noConfigRoot) === null);
+const prevStatusVerifyEnv = process.env.WORKFLOW_GUARD_VERIFY;
+process.env.WORKFLOW_GUARD_VERIFY = "node -e 'process.exit(0)'";
+check(
+	"verify command resolution puts the environment ahead of project config and detection",
+	verifyCommandSource(requirementsRoot) === "environment" && detectVerifyCommand(requirementsRoot) === "node -e 'process.exit(0)'",
+);
+if (prevStatusVerifyEnv === undefined) delete process.env.WORKFLOW_GUARD_VERIFY;
+else process.env.WORKFLOW_GUARD_VERIFY = prevStatusVerifyEnv;
+check("existingProjectConfigPath returns null-ish for a repo without config", existingProjectConfigPath(noConfigRoot) === undefined);
+rmSync(noConfigRoot, { recursive: true, force: true });
+rmSync(autoDetectRoot, { recursive: true, force: true });
+reloadProjectConfig(root);
 
 const conflictingConfigRoot = mkdtempSync(join(tmpdir(), "wg-status-conflicting-config-"));
 mkdirSync(join(conflictingConfigRoot, ".opencode"), { recursive: true });
@@ -3843,13 +4300,32 @@ check(
 	typeof p0ReviewResult === "string" && p0ReviewResult.includes("P0 or P1 blockers"),
 );
 
-// The rubric tool emits a real prompt with the current diff
+// The rubric tool emits a real prompt with a real diff. A fixture keeps this
+// independent of the checkout the suite runs in: once no base yields a diff the
+// tool now refuses instead of grading a substitute, so an ambient checkout with
+// nothing to review would assert the wrong thing.
 check("plugin registers guard_review_rubric tool", typeof customPlugin.tool?.guard_review_rubric?.execute === "function");
-const rubricOut = await customPlugin.tool?.guard_review_rubric?.execute({}, {} as any);
+const rubricAxesRepo = join(root, "wg-review-rubric-axes");
+mkdirSync(rubricAxesRepo, { recursive: true });
+spawnSync("git", ["init", "-b", "main"], { cwd: rubricAxesRepo });
+spawnSync("git", ["config", "user.email", "test@test.local"], { cwd: rubricAxesRepo });
+spawnSync("git", ["config", "user.name", "Test Runner"], { cwd: rubricAxesRepo });
+writeFileSync(join(rubricAxesRepo, "axes.txt"), "base\n");
+spawnSync("git", ["add", "axes.txt"], { cwd: rubricAxesRepo });
+spawnSync("git", ["commit", "-m", "base"], { cwd: rubricAxesRepo });
+spawnSync("git", ["switch", "-c", "feature/rubric-axes"], { cwd: rubricAxesRepo });
+writeFileSync(join(rubricAxesRepo, "axes.txt"), "base\nchange\n");
+spawnSync("git", ["add", "axes.txt"], { cwd: rubricAxesRepo });
+spawnSync("git", ["commit", "-m", "change"], { cwd: rubricAxesRepo });
+const rubricOut = await customPlugin.tool?.guard_review_rubric?.execute(
+	{ base: "main", directory: rubricAxesRepo },
+	{ sessionID: "s-rubric-axes", worktree: rubricAxesRepo, directory: rubricAxesRepo } as any,
+);
 check(
 	"guard_review_rubric returns the rubric with axes",
 	typeof rubricOut === "string" && rubricOut.includes("Test Integrity") && rubricOut.includes("Code Diff Under Review"),
 );
+rmSync(rubricAxesRepo, { recursive: true, force: true });
 const rubricOptionFlag = await customPlugin.tool?.guard_review_rubric?.execute({ base: "--output=injected" }, {} as any);
 check("guard_review_rubric sanitizes option flags in base ref", typeof rubricOptionFlag === "string" && !existsSync(join(root, "injected")));
 
@@ -3907,6 +4383,94 @@ check(
 	typeof rubricFallthrough === "string" && rubricFallthrough.includes("diff --git") && rubricFallthrough.includes("fallthrough.txt") && rubricFallthrough.includes("branch marker") && !rubricFallthrough.includes("uncommitted worktree edit"),
 );
 rmSync(rubricNoOrigin, { recursive: true, force: true });
+
+// Provenance: the rubric must name the tree it graded. A session whose own
+// checkout holds unrelated work must be able to grade a linked worktree, and
+// the rubric must say which workspace and base it read. Before this fix the
+// tool returned a rubric over whichever tree it happened to resolve and named
+// neither, so a real review was graded against the wrong diff.
+const rubricWtPrimary = join(root, "wg-rubric-wt-primary");
+mkdirSync(rubricWtPrimary, { recursive: true });
+spawnSync("git", ["init", "-b", "main"], { cwd: rubricWtPrimary });
+spawnSync("git", ["config", "user.email", "test@test.local"], { cwd: rubricWtPrimary });
+spawnSync("git", ["config", "user.name", "Test Runner"], { cwd: rubricWtPrimary });
+writeFileSync(join(rubricWtPrimary, "seed.txt"), "base\n");
+spawnSync("git", ["add", "seed.txt"], { cwd: rubricWtPrimary });
+spawnSync("git", ["commit", "-m", "base"], { cwd: rubricWtPrimary });
+// The session's own checkout carries unrelated work. Judging THIS tree would
+// put primaryOnlyMarker in the rubric instead of the worktree's change.
+spawnSync("git", ["switch", "-c", "feature/primary-unrelated"], { cwd: rubricWtPrimary });
+writeFileSync(join(rubricWtPrimary, "primary-only.txt"), "primaryOnlyMarker\n");
+spawnSync("git", ["add", "primary-only.txt"], { cwd: rubricWtPrimary });
+spawnSync("git", ["commit", "-m", "unrelated primary work"], { cwd: rubricWtPrimary });
+const rubricWtLinked = join(root, "wg-rubric-wt-linked");
+spawnSync("git", ["worktree", "add", "-q", "-b", "feature/wt-under-review", rubricWtLinked, "main"], { cwd: rubricWtPrimary });
+writeFileSync(join(rubricWtLinked, "worktree-change.txt"), "worktreeOnlyMarker\n");
+spawnSync("git", ["add", "worktree-change.txt"], { cwd: rubricWtLinked });
+spawnSync("git", ["commit", "-m", "worktree change under review"], { cwd: rubricWtLinked });
+const rubricWtRoot = String(spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: rubricWtLinked, encoding: "utf8" }).stdout).trim();
+const rubricWtDiff = String(spawnSync("git", ["diff", "--no-ext-diff", "main...HEAD", "--"], { cwd: rubricWtLinked, encoding: "utf8" }).stdout);
+const rubricWtOut = await customPlugin.tool?.guard_review_rubric?.execute(
+	{ directory: rubricWtLinked },
+	{ sessionID: "s-rubric-wt", worktree: rubricWtPrimary, directory: rubricWtPrimary } as any,
+);
+check(
+	"guard_review_rubric grades the requested worktree and names it in the provenance line",
+	typeof rubricWtOut === "string" &&
+		rubricWtOut.includes(`Provenance: workspace=${rubricWtRoot} base=main `) &&
+		rubricWtOut.includes(`diff=${Buffer.byteLength(rubricWtDiff, "utf8")} bytes`) &&
+		rubricWtOut.includes("worktreeOnlyMarker") &&
+		!rubricWtOut.includes("primaryOnlyMarker"),
+);
+
+// No matching base: refuse. The old code ran `git diff HEAD~1` and printed a
+// rubric over that substitute, so the caller got a confident review of the
+// wrong range with no indication that its base was never found.
+const rubricNoBase = join(root, "wg-rubric-no-base");
+mkdirSync(rubricNoBase, { recursive: true });
+spawnSync("git", ["init", "-b", "main"], { cwd: rubricNoBase });
+spawnSync("git", ["config", "user.email", "test@test.local"], { cwd: rubricNoBase });
+spawnSync("git", ["config", "user.name", "Test Runner"], { cwd: rubricNoBase });
+writeFileSync(join(rubricNoBase, "seed.txt"), "base\n");
+spawnSync("git", ["add", "seed.txt"], { cwd: rubricNoBase });
+spawnSync("git", ["commit", "-m", "base"], { cwd: rubricNoBase });
+writeFileSync(join(rubricNoBase, "last-commit.txt"), "substituteMarker\n");
+spawnSync("git", ["add", "last-commit.txt"], { cwd: rubricNoBase });
+spawnSync("git", ["commit", "-m", "last commit"], { cwd: rubricNoBase });
+const rubricNoBaseRoot = String(spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: rubricNoBase, encoding: "utf8" }).stdout).trim();
+const rubricNoBaseOut = await customPlugin.tool?.guard_review_rubric?.execute(
+	{ directory: rubricNoBase },
+	{ sessionID: "s-rubric-no-base", worktree: rubricNoBase, directory: rubricNoBase } as any,
+);
+check(
+	"guard_review_rubric refuses when no base yields a diff instead of grading a substitute",
+	typeof rubricNoBaseOut === "string" &&
+		rubricNoBaseOut.includes("No review diff found") &&
+		rubricNoBaseOut.includes(`workspace=${rubricNoBaseRoot}`) &&
+		rubricNoBaseOut.includes("bases=origin/main, origin/master, main, master") &&
+		rubricNoBaseOut.includes("Remedy") &&
+		!rubricNoBaseOut.includes("substituteMarker") &&
+		!rubricNoBaseOut.includes("Code Diff Under Review"),
+);
+
+// HEAD~1 is graded only when the caller asks for it, and the provenance line
+// says which range was graded so a reader can tell it is the last commit.
+const rubricHead1Out = await customPlugin.tool?.guard_review_rubric?.execute(
+	{ base: "HEAD~1", directory: rubricNoBase },
+	{ sessionID: "s-rubric-head1", worktree: rubricNoBase, directory: rubricNoBase } as any,
+);
+check(
+	"an explicit HEAD~1 base is honored and named in the provenance line",
+	typeof rubricHead1Out === "string" &&
+		rubricHead1Out.includes("base=HEAD~1") &&
+		rubricHead1Out.includes("fallback=HEAD~1") &&
+		rubricHead1Out.includes("substituteMarker") &&
+		rubricHead1Out.includes("Code Diff Under Review"),
+);
+rmSync(rubricNoBase, { recursive: true, force: true });
+spawnSync("git", ["worktree", "remove", "--force", rubricWtLinked], { cwd: rubricWtPrimary });
+rmSync(rubricWtLinked, { recursive: true, force: true });
+rmSync(rubricWtPrimary, { recursive: true, force: true });
 
 // Reviewer-type agents often lack record_review in their toolset entirely, so
 // the tool accepts recorders of any session type: the verdict binds to the
@@ -4215,6 +4779,14 @@ const strictSubagentResult = await strictPlugin.tool?.record_review?.execute(
 check("strict mode: subagent recorder records the approval", typeof strictSubagentResult === "string" && strictSubagentResult.includes("APPROVED"));
 const strictStatusAfterSubagent = JSON.parse(String(await strictPlugin.tool?.guard_status?.execute({ directory: strictRepo }, { sessionID: "s-strict-root", worktree: strictRepo, directory: strictRepo } as any)));
 check("strict mode: subagent approval satisfies the review gate", !strictStatusAfterSubagent.outstandingRequirements.includes("review") && strictStatusAfterSubagent.lastReview?.fresh === true);
+check(
+	"strict mode: guard_status attributes the approval to the subagent recorder, not its parent",
+	strictStatusAfterSubagent.lastReview?.recorderRole === "subagent" &&
+		strictStatusAfterSubagent.lastReview?.recorderSessionID === "s-strict-reviewer" &&
+		strictStatusAfterSubagent.lastReview?.targetSessionID === "s-strict-root" &&
+		strictStatusAfterSubagent.lastReview?.recorderSessionID !== strictStatusAfterSubagent.lastReview?.targetSessionID &&
+		typeof strictStatusAfterSubagent.lastReview?.timestamp === "number",
+);
 const strictPrAfterSubagent = JSON.parse(String(await strictPlugin.tool?.guard_why?.execute(strictPrProbe, { sessionID: "s-strict-root", worktree: strictRepo, directory: strictRepo } as any)));
 check("strict mode: PR preflight passes after subagent-recorded approval", strictPrAfterSubagent.status !== "blocked" && (strictPrAfterSubagent.status === "allowed" || strictPrAfterSubagent.code === "remote_state_unchecked"));
 if (strictPrAfterSubagent.status === "blocked") console.log("   blocked:", strictPrAfterSubagent.message);
@@ -4623,6 +5195,16 @@ const linkedAbsoluteWrite = await call("bash", { command: `echo x > ${join(wtRep
 check("an absolute target in the primary checkout stays allowed from a linked worktree", !blocked(linkedAbsoluteWrite));
 const linkedOutsideWrite = await call("bash", { command: `echo x > ${join(foreignWtRepo, "outside.txt")}`, workdir: wtLinked }, { sessionID: "s-wt-foreign", worktree: wtRepo, directory: wtRepo });
 check("an absolute target outside both checkouts is still blocked from a linked worktree", blocked(linkedOutsideWrite));
+// A session bound to the primary checkout must not silently edit into a sibling
+// worktree. The mutation still stays refused (a tool-call path never re-anchors
+// the boundary), but the block names the mismatch and the host move, or the
+// agent works around the guard through the shell.
+todo("s-wt-mismatch", item("edit in the linked worktree", "in_progress"));
+const mismatchWrite = await call("write", { filePath: join(wtLinked, "mismatch.ts"), content: "x" }, { sessionID: "s-wt-mismatch", worktree: wtRepo, directory: wtRepo });
+check(
+	"an edit into a linked worktree names the worktree mismatch and the move",
+	blocked(mismatchWrite) && String(mismatchWrite).includes(wtLinked) && String(mismatchWrite).includes(wtRepo) && String(mismatchWrite).includes("session_move"),
+);
 
 // An in-command `cd` moves the tree later segments run in, so the walk has to
 // follow it. Judging every segment against the shell's initial `workdir` let
@@ -5505,6 +6087,33 @@ check("checkInteractiveTtyCommand permits npm init --yes", !checkInteractiveTtyC
 check("checkInteractiveTtyCommand detects apt-get install without -y", checkInteractiveTtyCommand("apt-get install curl").isInteractive);
 check("checkInteractiveTtyCommand permits apt-get install -y", !checkInteractiveTtyCommand("apt-get install -y curl").isInteractive);
 check("checkInteractiveTtyCommand permits regular non-interactive command", !checkInteractiveTtyCommand("ls -la && git status").isInteractive);
+// Command position, not raw text: a pattern word in an argument is data.
+check("checkInteractiveTtyCommand permits sudo inside a grep pattern", !checkInteractiveTtyCommand(`grep -rn "sudo" docs/`).isInteractive);
+check("checkInteractiveTtyCommand permits an exact grep for sudo", !checkInteractiveTtyCommand("grep -n sudo file.txt").isInteractive);
+check("checkInteractiveTtyCommand permits sudo in a piped grep pattern", !checkInteractiveTtyCommand("journalctl --user -u x -n 20 --no-pager 2>&1 | grep -i sudo").isInteractive);
+check("checkInteractiveTtyCommand permits an interactive rebase pattern in a grep pattern", !checkInteractiveTtyCommand(`grep -n "git rebase -i" test/test.mts`).isInteractive);
+check("checkInteractiveTtyCommand permits npm init as grep data", !checkInteractiveTtyCommand(`grep -n "npm init" README.md`).isInteractive);
+check("checkInteractiveTtyCommand permits an editor name in a printf string", !checkInteractiveTtyCommand(`printf "%s\\n" "vim is not installed"`).isInteractive);
+check("checkInteractiveTtyCommand permits git log grep for interactive rebase", !checkInteractiveTtyCommand(`git log --grep="rebase -i"`).isInteractive);
+check("checkInteractiveTtyCommand permits a command name fed to a filter", !checkInteractiveTtyCommand(`echo "apt-get install curl" | cat`).isInteractive);
+// The same commands still block at command position.
+check("checkInteractiveTtyCommand still detects a chained editor", checkInteractiveTtyCommand("cd /repo && nano notes.txt").isInteractive);
+check("checkInteractiveTtyCommand still detects a shell -c editor", checkInteractiveTtyCommand("sh -c 'vim notes.txt'").isInteractive);
+check("checkInteractiveTtyCommand still detects eval npm init", checkInteractiveTtyCommand("eval 'npm init'").isInteractive);
+check("checkInteractiveTtyCommand still detects a wrapped sudo", checkInteractiveTtyCommand("env FOO=1 sudo ls").isInteractive);
+check("checkInteractiveTtyCommand still detects sudo before an editor", checkInteractiveTtyCommand("sudo vim notes.txt").isInteractive);
+check("checkInteractiveTtyCommand still detects a wrapped sudo before an editor", checkInteractiveTtyCommand("env A=1 sudo vim notes.txt").isInteractive);
+check("checkInteractiveTtyCommand still detects a timeout-wrapped sudo", checkInteractiveTtyCommand("timeout 5 sudo ls").isInteractive);
+check("checkInteractiveTtyCommand still detects sudo as a loop body", checkInteractiveTtyCommand("while true; do sudo ls; done").isInteractive);
+check("checkInteractiveTtyCommand still detects sudo after command", checkInteractiveTtyCommand("command sudo ls").isInteractive);
+check("checkInteractiveTtyCommand still detects git add -p", checkInteractiveTtyCommand("git add -p").isInteractive);
+check("checkInteractiveTtyCommand still detects yum install without -y", checkInteractiveTtyCommand("yum install curl").isInteractive);
+check("checkInteractiveTtyCommand still detects an apt install in a then body", checkInteractiveTtyCommand("if true; then apt-get install curl; fi").isInteractive);
+check("checkInteractiveTtyCommand still detects an apt install in a nested shell", checkInteractiveTtyCommand("bash -lc 'apt-get install curl'").isInteractive);
+check("checkInteractiveTtyCommand still detects busybox vi", checkInteractiveTtyCommand("busybox vi notes.txt").isInteractive);
+check("shellHasSudoWrapper reports a bare sudo", shellHasSudoWrapper("sudo ls"));
+check("shellHasSudoWrapper reports a sudo behind env", shellHasSudoWrapper("env FOO=1 sudo ls"));
+check("shellHasSudoWrapper ignores sudo as an argument", !shellHasSudoWrapper("grep -n sudo file.txt"));
 
 check("shell tool blocks nano", blocked(await shell("nano README.md")));
 check("shell tool blocks less", blocked(await shell("less package.json")));
@@ -5544,6 +6153,53 @@ check("shell tool blocks npm audit fix --force", blocked(await shell("npm audit 
 check("shell tool blocks global npm install", blocked(await shell("npm i -g tsx")));
 check("shell tool blocks direct npm publish", blocked(await shell("npm publish --access public")));
 check("shell tool allows regular npm install", !(await shell("npm install lodash")));
+
+// 18. Policy 28: Agent Delegation Boundary
+console.log("- Policy 28: Agent Delegation Boundary -");
+check("delegationSpawnIn detects claude", delegationSpawnIn('claude -p "summarise"') === "claude");
+check("delegationSpawnIn detects codex", delegationSpawnIn("codex exec 'run tests'") === "codex");
+check("delegationSpawnIn detects gemini", delegationSpawnIn("gemini -p 'x'") === "gemini");
+check("delegationSpawnIn detects aider", delegationSpawnIn("aider --message 'x'") === "aider");
+check("delegationSpawnIn detects opencode run", delegationSpawnIn("opencode run 'x'") === "opencode run");
+check("delegationSpawnIn detects opencode run behind a global flag", delegationSpawnIn("opencode --dir /tmp run 'x'") === "opencode run");
+check("delegationSpawnIn detects opencode run behind a value flag", delegationSpawnIn("opencode --log-level debug run 'x'") === "opencode run");
+check("delegationSpawnIn permits an opencode help request naming run", delegationSpawnIn("opencode --help run") === undefined);
+check("delegationSpawnIn permits another opencode subcommand", delegationSpawnIn("opencode export ses_abc") === undefined);
+check("delegationSpawnIn does not read a plugin argument as the subcommand", delegationSpawnIn("opencode --model x plugin add run") === undefined);
+check("delegationSpawnIn detects a path-qualified executable", delegationSpawnIn("/usr/local/bin/claude -p x") === "claude");
+check("delegationSpawnIn unwraps env assignments", delegationSpawnIn("env FOO=1 claude -p x") === "claude");
+check("delegationSpawnIn unwraps sudo options", delegationSpawnIn("sudo -u deploy claude -p x") === "claude");
+check("delegationSpawnIn unwraps timeout", delegationSpawnIn("timeout 30 codex exec x") === "codex");
+check("delegationSpawnIn unwraps command builtin", delegationSpawnIn("command claude -p x") === "claude");
+check("delegationSpawnIn detects a chained segment", delegationSpawnIn("echo hi | claude -p x") === "claude");
+check("delegationSpawnIn detects a cd-prefixed segment", delegationSpawnIn("cd /tmp && claude -p x") === "claude");
+check("delegationSpawnIn detects a grouping subshell", delegationSpawnIn("ls && (claude -p x)") === "claude");
+check("delegationSpawnIn detects npx package execution", delegationSpawnIn("npx -y claude-code -p x") === "claude");
+check("delegationSpawnIn detects scoped npx package", delegationSpawnIn("npx @openai/codex exec x") === "codex");
+check("delegationSpawnIn detects bunx package execution", delegationSpawnIn("bunx gemini-cli -p x") === "gemini");
+check("delegationSpawnIn detects a versioned npx package", delegationSpawnIn("npx claude-code@latest -p x") === "claude");
+check("delegationSpawnIn permits an argument-only mention", delegationSpawnIn("grep claude README.md") === undefined);
+check("delegationSpawnIn permits a quoted argument mention", delegationSpawnIn('echo "run claude for details"') === undefined);
+check("delegationSpawnIn permits a git log grep value", delegationSpawnIn("git log --grep=codex") === undefined);
+check("delegationSpawnIn permits an npx plugin flag value", delegationSpawnIn("npx prettier --plugin claude --write src") === undefined);
+check("delegationSpawnIn permits a read-only opencode verb", delegationSpawnIn("opencode plugin list") === undefined);
+
+check("shell tool blocks direct claude spawn", blocked(await shell('claude -p "summarise"')),);
+check("delegation block reason names the escape", ((await shell("claude -p x")) ?? "").includes("outside this session's workflow guard"));
+check("shell tool blocks opencode run", blocked(await shell("opencode run 'do the work'")));
+check("shell tool blocks a wrapped codex spawn", blocked(await shell("env FOO=1 timeout 30 codex exec x")));
+check("shell tool blocks a chained aider spawn", blocked(await shell("git status && aider --message x")));
+check("shell tool blocks an npx claude-code spawn", blocked(await shell("npx -y claude-code -p x")));
+check("shell tool blocks a bash -c claude payload", blocked(await shell("bash -c 'claude -p x'")));
+check("shell tool blocks a sh -lc codex payload", blocked(await shell("sh -lc 'codex exec x'")));
+check("shell tool blocks an eval claude payload", blocked(await shell("eval 'claude -p x'")));
+check("shell tool blocks a heredoc body that runs claude", blocked(await shell("bash <<'EOF'\nclaude -p x\nEOF")));
+check("shell tool blocks delegation for a read-only subagent", blocked(await call("bash", { command: "claude -p x" }, { sessionID: "s-child", agent: "reviewer" })));
+check("shell tool blocks delegation for a worker subagent", blocked(await call("bash", { command: "gemini -p x" }, { sessionID: "s-child", agent: "executor" })));
+check("shell tool allows an argument-only claude mention", !(await shell("grep claude README.md")));
+check("shell tool allows prose quoting a launcher", !(await shell('echo "run claude for details"')));
+check("shell tool allows a prose heredoc mentioning claude", !(await shell("cat > notes.md <<'EOF'\nclaude is an agent CLI\nEOF")));
+check("shell tool allows a read-only subagent to grep a launcher name", !(await call("bash", { command: "grep claude README.md" }, { sessionID: "s-child", agent: "reviewer" })));
 
 // Durable Recovery Checkpoints
 console.log("- Durable Recovery Checkpoints -");
@@ -6468,6 +7124,16 @@ check("tool.definition todowrite enriches with planning and status guidance", to
 const systemOutput = { system: ["Base system prompt"] };
 await defPlugin["experimental.chat.system.transform"]?.({ model: { id: "gemini-flash" } as any }, systemOutput);
 check("experimental.chat.system.transform adds workflow guard guidance", systemOutput.system.length === 2 && systemOutput.system[1].includes("## Workflow Guard & Operational Tools") && systemOutput.system[1].includes("guard_next_tasks") && systemOutput.system[1].includes("guard_review_rubric"));
+// A reviewer agent that denies every action does not carry record_review, so
+// the injected instruction must name the calling session as the recorder. The
+// old text told the subagent to record its own verdict, which the fleet
+// reviewer could not do.
+check(
+	"injected guidance names the calling session as the review recorder",
+	systemOutput.system[1].includes("The calling session records that subagent's verdict") &&
+		systemOutput.system[1].includes("may not carry the tool") &&
+		!systemOutput.system[1].includes("that records its verdict with `record_review`"),
+);
 const systemOutputIdem = { system: [...systemOutput.system] };
 await defPlugin["experimental.chat.system.transform"]?.({ model: { id: "gemini-flash" } as any }, systemOutputIdem);
 check("experimental.chat.system.transform is idempotent", systemOutputIdem.system.length === 2);
@@ -7100,6 +7766,28 @@ try {
 		"seat no longer denies a cwd-dependent push from a protected session checkout",
 		protectedCheckoutSeat.effect === "abstain" && protectedCheckoutSeat.decision?.code === "repository_unidentified",
 	);
+	// `pull` is a history write only on a protected branch, and the seat cannot
+	// see which checkout the command runs in, so it defers rather than blocking
+	// a sync that a linked feature worktree would allow.
+	const pullSeat = await evaluatePermissionSeat(
+		{ ...seatEvent(["git pull --ff-only"]), sessionID: "s-seat-pull" },
+		{ workspaceRoot: seatMainRepo, client: fakeClient as unknown },
+	);
+	check(
+		"seat defers a cwd-dependent pull instead of judging the session checkout",
+		pullSeat.effect === "abstain" && pullSeat.decision?.code === "repository_unidentified",
+	);
+	// An explicit `-C` puts the repository back in the command text, so the seat
+	// judges it for real: a protected checkout with no upstream is a block, not
+	// a deferral.
+	const explicitPullSeat = await evaluatePermissionSeat(
+		{ ...seatEvent([`git -C ${seatMainRepo} pull --ff-only`]), sessionID: "s-seat-explicit-pull" },
+		{ workspaceRoot: seatMainRepo, client: fakeClient as unknown },
+	);
+	check(
+		"seat still denies an explicitly named protected pull",
+		explicitPullSeat.effect === "deny" && explicitPullSeat.decision?.policy === "git",
+	);
 	// A push whose DESTINATION is protected is a finding in every checkout, so
 	// the workdir cannot change the verdict and the seat keeps its denial.
 	const protectedDestSeat = await evaluatePermissionSeat(
@@ -7704,9 +8392,43 @@ const ocJson = "open" + "code.json";
 const ocJsonc = "open" + "code.jsonc";
 setWorkspaceRoot(root);
 
-// Legacy (no live roots configured): the copy SOURCE under a config path alone
-// blocks the command — the F3 false positive, pinned as current behavior.
-check("legacy: cp FROM a .config/opencode source is blocked without live roots", blocked(await call("bash", { command: `cp ${livePlane}/agent/x.md ./draft.md` }, { sessionID: "s-active" })));
+// Legacy (no live roots configured): a copy-like verb reads its sources and
+// writes only its destination, so a guarded SOURCE alone is a read. This is the
+// F3 false positive, now allowed in both modes.
+const legacyCpFrom = (command: string) => call("bash", { command }, { sessionID: "s-active" });
+check("legacy: cp FROM a .config/opencode source is allowed without live roots", !blocked(await legacyCpFrom(`cp ${livePlane}/agent/x.md ./draft.md`)));
+check("legacy: cp FROM a .config/opencode source with a redirect is allowed", !blocked(await legacyCpFrom(`cp ${livePlane}/agent/x.md ./draft.md 2>/dev/null`)));
+check("legacy: a multi-source cp with one guarded source is allowed", !blocked(await legacyCpFrom(`cp ./notes.md ${livePlane}/agent/x.md ./draft.md`)));
+check("legacy: ln -s FROM a .config/opencode source is allowed", !blocked(await legacyCpFrom(`ln -s ${livePlane}/agent/x.md ./draft-link.md`)));
+check("legacy: cp -s FROM a .config/opencode source is allowed", !blocked(await legacyCpFrom(`cp -s ${livePlane}/agent/x.md ./draft-link.md`)));
+// A hard link is a second writable name for the guarded inode, so it stays a
+// mutation of the guarded file even when the link lands in the workspace.
+check("legacy: a hard link FROM a .config/opencode path is still blocked", blocked(await legacyCpFrom(`ln ${livePlane}/agent/x.md ./hard-link.md`)));
+check("legacy: cp -l FROM a .config/opencode path is still blocked", blocked(await legacyCpFrom(`cp -l ${livePlane}/agent/x.md ./hard-link.md`)));
+check("legacy: cp --link FROM a .config/opencode path is still blocked", blocked(await legacyCpFrom(`cp --link ${livePlane}/agent/x.md ./hard-link.md`)));
+// The true positives hold: a guarded destination is still a mutation.
+check("legacy: cp INTO a .config/opencode path is still blocked", blocked(await legacyCpFrom(`cp ./draft.md ${livePlane}/agent/x.md`)));
+check("legacy: cp with a guarded source and destination is still blocked", blocked(await legacyCpFrom(`cp ${livePlane}/agent/x.md ${livePlane}/agent/y.md`)));
+check("legacy: cp INTO a guarded path with a redirect is still blocked", blocked(await legacyCpFrom(`cp ./draft.md ${livePlane}/agent/x.md 2>/dev/null`)));
+check("legacy: cp -t a guarded directory is still blocked", blocked(await legacyCpFrom(`cp -t ${livePlane}/agent ./draft.md`)));
+check("legacy: cp --target-directory=a guarded directory is still blocked", blocked(await legacyCpFrom(`cp --target-directory=${livePlane}/agent ./draft.md`)));
+check("legacy: a multi-source cp into a guarded directory is still blocked", blocked(await legacyCpFrom(`cp ./a.md ./b.md ${livePlane}/agent`)));
+check("legacy: a wrapped cp into a guarded path is still blocked", blocked(await legacyCpFrom(`env FOO=1 cp ./draft.md ${livePlane}/agent/x.md`)));
+check("legacy: command-prefixed cp into a guarded path is still blocked", blocked(await legacyCpFrom(`command cp ./draft.md ${livePlane}/agent/x.md`)));
+check("legacy: fd duplication after a guarded cp destination is still blocked", blocked(await legacyCpFrom(`cp ./draft.md ${livePlane}/agent/x.md 2>&1`)));
+check("legacy: fd duplication before a guarded cp destination is still blocked", blocked(await legacyCpFrom(`cp ./draft.md 2>&1 ${livePlane}/agent/x.md`)));
+check("legacy: a discarded redirect before a guarded cp destination is still blocked", blocked(await legacyCpFrom(`cp ./draft.md >/dev/null 2>&1 ${livePlane}/agent/x.md`)));
+check("legacy: fd duplication does not mask a guarded redirect", blocked(await legacyCpFrom(`echo x 2>&1 > ${livePlane}/agent/x.md`)));
+check("legacy: fd duplication with no guarded path is allowed", !blocked(await legacyCpFrom(`cp ./draft.md ./copy.md 2>&1`)));
+check("legacy: ln -sfn FROM a .config/opencode source is allowed", !blocked(await legacyCpFrom(`ln -sfn ${livePlane}/agent/x.md ./draft-link.md`)));
+check("legacy: install -d -t a guarded directory is still blocked", blocked(await legacyCpFrom(`install -d -t ${livePlane}/plugins ./build`)));
+check("legacy: ln INTO a .config/opencode path is still blocked", blocked(await legacyCpFrom(`ln -s ./draft-link.md ${livePlane}/agent/x.md`)));
+check("legacy: install -d a guarded directory is still blocked", blocked(await legacyCpFrom(`install -d ${livePlane}/plugins`)));
+check("legacy: install -d a workspace directory is allowed", !blocked(await legacyCpFrom(`install -d ./build/out`)));
+// mv removes its source, so a guarded source stays a mutation.
+check("legacy: mv FROM a .config/opencode path is still blocked", blocked(await legacyCpFrom(`mv ${livePlane}/agent/x.md ./draft.md`)));
+check("legacy: tee INTO a .config/opencode path is still blocked", blocked(await legacyCpFrom(`echo x | tee ${livePlane}/agent/x.md`)));
+check("legacy: a redirect INTO a .config/opencode path is still blocked", blocked(await legacyCpFrom(`echo x > ${livePlane}/agent/x.md`)));
 
 // Declare the live control plane via project config, then reload.
 writeFileSync(join(lcpRoot, ".opencode", "workflow-guard.json"), JSON.stringify({ liveControlPlanePaths: [livePlane] }));

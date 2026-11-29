@@ -1,5 +1,73 @@
 # Changelog
 
+## 1.20.3
+
+### Patch Changes
+
+- eb346c9: Policy 22 now judges every interactive-command pattern at command position, matching how monitors and pagers already worked. An editor name, `sudo`, `git rebase -i`, `git add -p`, or an unconfirmed `npm init` / apt / yum install that appears only as an argument is data, so `grep -n 'sudo'`, `grep -n 'git rebase -i'`, and `printf "%s" "vim is not installed"` are allowed. The commands themselves still block, including behind wrappers (`env FOO=1 sudo ls`, `timeout 5 sudo ls`), in a control-flow body (`while true; do sudo ls; done`, `then apt-get install curl`), through `eval`, through `sh -c`, and via `busybox`. A `sudo` wrapper is reported by the shell unwrapper, because unwrapping removes it before the command word. A command name delivered to a shell as stdin data (`echo 'vim x' | sh`) is a documented limitation.
+- 1d3ff3d: Policy 6 no longer treats a copy source under a config path as a settings mutation when no live control plane is declared. `cp`, `ln -s`, and `install` are judged by their destination operand, so `cp ~/.config/opencode/templates/x ./draft.md` is allowed. A guarded destination still blocks, including through `-t`, `--target-directory=`, and `install -d`. A hard link stays blocked because it is a second writable name for the guarded inode, so `ln` without `-s` and `cp -l`/`--link` keep the broad match. `mv` keeps the broad any-operand match because the move removes its source. A guarded destination written after an fd duplication (`2>&1`) is now blocked as well; the duplication no longer splits the command into a fragment the guard does not read.
+
+## 1.20.2
+
+### Patch Changes
+
+- 69991e8: Let the agent finish the cleanup a merged PR requires. `git branch -d <branch>` and `git branch --delete <branch>` are now permitted while the checkout sits on the protected branch, and a remote branch already merged into the remote default can be deleted with `git push <remote> --delete <branch>` or a `:<branch>` refspec.
+
+    Both halves used to be blocked, so every merge ended with the operator running two commands by hand. The exemption stays narrow. Git refuses `-d` unless the branch is fully merged, so the deletion cannot drop an unreviewed commit. `git branch -D`, a forced refspec, `--prune`, `--mirror`, a protected branch name, an unmerged branch, and any fully-qualified refspec outside `refs/heads/` all stay blocked. Remote deletion resolves the branch through `refs/heads/<branch>` or `refs/remotes/origin/<branch>` explicitly, so a tag that shares the name cannot satisfy the merged check.
+
+- 0bd33de: A reworded active task is a refinement, not a silent deletion, when its text keeps every word of the original and adds at least one more. The write now passes, the task keeps its original mutation window, and the acceptance is journaled as `todo_refined`. A reword that drops or substitutes a word still blocks, and a one-word task still needs an exact match.
+
+## 1.20.1
+
+### Patch Changes
+
+- f465f87: Allow a stale protected checkout to sync. `git merge --ff-only [<ref>]`, `git rebase <ref>`, and `git pull --ff-only` are now permitted on `main`/`master` when the target is the branch's tracked upstream or the remote default and `HEAD` is already an ancestor of it, so the sync adds no commit and rewrites none.
+
+    A protected branch with no safe sync path was the defect: every remote refresh was refused with "create a feature branch first", which left the primary checkout permanently stale. The exemption stays narrow. `git merge` without `--ff-only`, a bare `git pull`, a local branch target, a different remote branch, a named remote and branch, and a diverged branch all stay blocked.
+
+    An unqualified `git pull` on a protected branch is now a blocked history write rather than an unclassified command, because with `pull.rebase` set it replays local commits. The permission seat defers any `pull` to `execute.before`, since whether the checkout is protected is a fact the seat cannot see.
+
+## 1.20.0
+
+### Minor Changes
+
+- 4e63e6d: Refuse shell-spawned agent CLIs, and close the live-system and self-config gaps around them.
+
+    - New Policy 28 blocks `claude`, `codex`, `gemini`, `aider`, and `opencode run` in command position. It unwraps shell wrappers, chained segments, `npx`/`bunx` package execution, and inline interpreter payloads first, so a spawned agent cannot bypass the guard's hooks. The host's `task` tool remains the governed path to a subagent.
+    - Policy 4 now blocks Azure RBAC role-assignment changes, PR merges through `gh`, and raw DELETE requests through `gh api`, including wrapped and chained forms.
+    - Policy 6 now blocks the `opencode plugin` and `opencode mcp` mutating verbs, so an agent cannot remove or replace the guard from its own control plane. Read-only listing stays allowed.
+
+## 1.19.6
+
+### Patch Changes
+
+- 2b045c5: `guard_review_rubric` now names the workspace, base ref, and diff byte count it graded in a `Provenance:` line. When no listed base yields a diff it refuses with the workspace, every base it tried, and the remedy, instead of silently grading `git diff HEAD~1`. `HEAD~1` is graded only when the caller passes `base: "HEAD~1"`.
+
+    The injected workflow guidance and both tool descriptions now say the calling session records the reviewer subagent's verdict, because a reviewer agent's host permission list may omit `record_review`.
+
+    A recognized shell writer (redirect, `tee`, `sed -i`, `cp`/`mv`/`ln`, `rm`, `truncate`, `dd of=`, `git apply`, `git am`, and a `mv` source) is now refused when its target is claimed by another session, matching the direct-edit claim check. A shell write never acquires a claim, so it cannot strand one.
+
+## 1.19.5
+
+### Patch Changes
+
+- aacd45a: Expose the provenance of verification and review evidence in `guard_status`.
+
+    - `guard_status.lastVerify` now reports its observation timestamp and duration beside the command, pass state, freshness, evidence id, and commit hash. A configured `verifyCommand` that runs green therefore leaves a record naming when it ran and the commit it covered, instead of only an anonymous evidence id.
+    - `guard_status.lastReview` now reports its observation timestamp together with `recorderSessionID`, `recorderRole` (`root` or `subagent`), and `targetSessionID`. Under `requireSubagentReview`, this shows that an approval came from a subagent session rather than the root session it was recorded for.
+    - `record_review` keeps the recorder lineage on the stored verdict, and the durable review cache carries the same optional fields. `record_review` itself stays registered for every session; a deny-all reviewer toolset still needs the host permission grant in its own agent definition.
+
+## 1.19.4
+
+### Patch Changes
+
+- 7ef8009: Allow sanctioned scratch writes, reclaim leaked file claims by TTL, and name the verify-config source.
+
+    - `/tmp/opencode` is now a write allowance rather than a block with a nicer message. A write is allowed for a real session and only while the target's canonical location stays inside that exact directory. The root must be a real directory. A symlink that leaves it, a sibling that shares the prefix, a `..` traversal out of it, and a session-less write stay blocked. The todo and feature-branch gates still apply, as they do to every mutation. A scratch write skips the file-claim, prior-read, and mutation-evidence steps because it is not repository state.
+    - A leaked file claim is now reclaimed by two audited rules, both scoped to the contended paths so a long-running command elsewhere keeps its claim. The existing idle rule stays. A new TTL rule releases a claim older than `claimTtlMs` (default five minutes, `WORKFLOW_GUARD_CLAIM_TTL_MS` wins) even when the owner record cannot be read, which covers a deleted session and a server restart. The reclaim is journaled as `claim_ttl_expired` with the owner and claim age, and the conflict message names the owner, age, and reclaim step.
+    - `guard_status` reports `projectConfig.configPath`, the project config file actually read, plus `verifyCommandSource` (`environment`, `project-config`, `auto-detected`, or null). A null `verifyCommand` with a null source means the repository has neither a configured nor a detectable command, which is now distinguishable from an auto-detected command.
+    - A reviewer agent's access to `record_review` is a host permission grant, not a guard policy. The tool stays registered for every session regardless of `requireReview`, so an agent with a deny-all permission list must allow it in its own definition. This release documents that lever and covers the registration with a regression test.
+
 ## 1.19.3
 
 ### Patch Changes
